@@ -5,8 +5,11 @@ import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { AgentDiscoveryService, AgentManager, AgentRegistry, FreebuffAdapter, MockAgentAdapter } from '@dualforge/agent-core';
 import { OpenCodeAdapter, type OpenCodeSessionStatus } from '@dualforge/agent-core/adapters/opencode';
+import { CodexAdapter } from '@dualforge/agent-core/adapters/codex';
 import { TaskService } from './services/task-service.js';
 import { TaskCoordinator } from './services/task-coordinator.js';
+import { GitWorktreeManager } from './services/git-worktree-manager.js';
+import { matchesProcessIdentity, readProcessIdentity } from './services/process-identity.js';
 import { FilesystemMonitor, GitMonitor } from '@dualforge/monitoring';
 import type { AgentDescriptor, AppEvent, EventType, Project, SupervisorSettings, TaskStatus } from '@dualforge/shared';
 import { OllamaSupervisor, SupervisorContextEngine } from '@dualforge/supervisor';
@@ -63,6 +66,7 @@ const bus = new EventBus(async (event) => {
 });
 await store.run('DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY timestamp DESC LIMIT -1 OFFSET 20000)');
 const taskService = new TaskService(store, bus);
+const worktreeManager = new GitWorktreeManager(path.join(dataDirectory, 'worktrees'));
 
 async function persistAgentDescriptor(agent: AgentDescriptor): Promise<void> {
   await store.transaction((database) => {
@@ -98,40 +102,119 @@ const openCodeAdapter = new OpenCodeAdapter({
   persistAgent: persistAgentDescriptor,
   persistProcess: async (status) => {
     const id = 'opencode-owned';
-    await store.run('INSERT INTO agent_processes (id,agent_id,pid,endpoint,status,started_at,stopped_at,last_error) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET pid=excluded.pid,endpoint=excluded.endpoint,status=excluded.status,started_at=COALESCE(agent_processes.started_at,excluded.started_at),stopped_at=excluded.stopped_at,last_error=excluded.last_error', [id, 'opencode', status.pid, status.endpoint, status.running ? 'running' : 'stopped', status.startedAt, status.running ? null : new Date().toISOString(), status.lastError]);
+    const identity = JSON.stringify({ executablePath: openCodeAdapter.getIntegrationStatus().executablePath });
+    await store.run('INSERT INTO agent_processes (id,agent_id,pid,endpoint,status,started_at,stopped_at,last_error,identity) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET pid=excluded.pid,endpoint=excluded.endpoint,status=excluded.status,started_at=CASE WHEN excluded.status=\'running\' THEN excluded.started_at ELSE agent_processes.started_at END,stopped_at=excluded.stopped_at,last_error=excluded.last_error,identity=excluded.identity', [id, 'opencode', status.pid, status.endpoint, status.running ? 'running' : 'stopped', status.startedAt, status.running ? null : new Date().toISOString(), status.lastError, identity]);
   },
   persistSession: async (session, openCodeSessionId, directory, taskId, status, lastOutput) => {
     await store.run('INSERT INTO opencode_sessions (id,open_code_session_id,agent_id,project_id,task_id,directory,status,started_at,ended_at,last_output) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id,status=excluded.status,ended_at=excluded.ended_at,last_output=excluded.last_output', [session.id, openCodeSessionId, 'opencode', session.projectId, taskId, directory, status, session.startedAt, session.endedAt, lastOutput]);
     await store.run('INSERT INTO agent_sessions (id,agent_id,project_id,status,started_at,ended_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,ended_at=excluded.ended_at', [session.id, 'opencode', session.projectId, session.status, session.startedAt, session.endedAt]);
   },
-  persistTaskStatus: async (taskId, status) => taskService.updateFromAgent(taskId, status),
+  persistTaskStatus: async (taskId, status, reason) => taskService.updateFromAgent(taskId, status, reason),
   completeTask: async (taskId, projectId, sessionId, agentId) => taskService.complete(taskId, projectId, sessionId, agentId),
   emit: async (type, payload) => { await bus.emit(type as EventType, payload as never); },
 });
 registry.register(openCodeAdapter);
+const codexAdapter = new CodexAdapter({
+  executablePath: process.env.CODEX_EXECUTABLE_PATH ?? null,
+  timeoutMs: Number(process.env.CODEX_TASK_TIMEOUT_MS ?? 30 * 60 * 1000),
+  persistSession: async (session, directory, taskId) => {
+    const projectId = session.projectId;
+    if (!projectId) return;
+    await store.run('INSERT INTO codex_sessions (id,agent_id,project_id,task_id,directory,status,started_at,ended_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id,status=excluded.status,ended_at=excluded.ended_at', [session.id, 'codex', projectId, taskId, directory, session.status, session.startedAt, session.endedAt]);
+    await store.run('INSERT INTO agent_sessions (id,agent_id,project_id,status,started_at,ended_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,ended_at=excluded.ended_at', [session.id, 'codex', projectId, session.status, session.startedAt, session.endedAt]);
+  },
+  persistProcess: async (taskId, pid, status, lastError, executablePath) => {
+    const now = new Date().toISOString();
+    const identity = JSON.stringify({ executablePath, taskId });
+    await store.run('INSERT INTO agent_processes (id,agent_id,pid,status,started_at,stopped_at,last_error,identity) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET pid=excluded.pid,status=excluded.status,stopped_at=excluded.stopped_at,last_error=excluded.last_error,identity=excluded.identity', [`codex-task:${taskId}`, 'codex', pid, status, now, status === 'running' ? null : now, lastError, identity]);
+  },
+  emit: async (type, payload) => {
+    if (type === 'AGENT_OUTPUT' || type === 'AGENT_ERROR') await bus.emit(type, payload as never);
+    if (type === 'AGENT_ERROR') await taskService.updateFromAgent(String(payload.taskId ?? ''), 'failed', String(payload.message ?? 'Codex execution failed'));
+    if (type === 'TASK_UPDATED' && payload.status === 'completed') await taskService.complete(String(payload.taskId), String(payload.projectId), String(payload.sessionId), 'codex');
+    else if (type === 'TASK_UPDATED' && payload.status === 'cancelled') await taskService.updateFromAgent(String(payload.taskId), 'cancelled');
+    else if (type === 'TASK_UPDATED' && payload.status === 'failed') await taskService.updateFromAgent(String(payload.taskId), 'failed', String(payload.message ?? 'Codex execution failed'));
+  },
+});
+registry.register(codexAdapter);
 const taskCoordinator = new TaskCoordinator(
   store,
   bus,
   taskService,
   async (task) => {
-    if (task.assignedAgentId !== 'opencode') throw new Error(`Agent ${task.assignedAgentId ?? 'unknown'} does not have an executable task adapter`);
     const directory = await validateProjectDirectory(task.workspaceRef);
+    const correctionSource = task.title.startsWith('Correction:') ? task.dependencies?.[0] : undefined;
+    const correctionDirectory = correctionSource
+      ? store.all<{ directory: string }>('SELECT directory FROM worktree_metadata WHERE task_id=? AND project_id=?', [correctionSource, task.projectId])[0]?.directory
+      : undefined;
+    if (task.assignedAgentId === 'codex') {
+      const worktree = correctionDirectory ? null : task.executionMode === 'parallel' && await worktreeManager.canIsolate(directory) ? await worktreeManager.create(task.projectId, task.id, directory) : null;
+      const workspace = correctionDirectory ? await validateProjectDirectory(correctionDirectory) : worktree ? await validateProjectDirectory(worktree.directory) : directory;
+      if (worktree) await store.run('INSERT INTO worktree_metadata (id,project_id,task_id,agent_id,repository,directory,branch,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)', [randomUUID(), task.projectId, task.id, 'codex', worktree.repository, workspace, worktree.branch, 'active', new Date().toISOString()]);
+      if (!codexAdapter.isConnected) await codexAdapter.connect();
+      const session = await codexAdapter.createSession(task.projectId, workspace);
+      await codexAdapter.submitTask(session.id, task.id, task.projectId, task.description);
+      return { sessionId: session.id, workspaceRef: workspace, ...(worktree ? { strategy: 'git-worktree' } : {}) };
+    }
+    if (task.assignedAgentId !== 'opencode') throw new Error(`Agent ${task.assignedAgentId ?? 'unknown'} does not have an executable task adapter`);
     if (!openCodeAdapter.isConnected) await openCodeAdapter.connect();
-    const session = await openCodeAdapter.createSession({ id: task.projectId, directory }, task.title, task.id);
+    const worktree = correctionDirectory ? null : task.executionMode === 'parallel' && await worktreeManager.canIsolate(directory) ? await worktreeManager.create(task.projectId, task.id, directory) : null;
+    const workspace = correctionDirectory ? await validateProjectDirectory(correctionDirectory) : worktree ? await validateProjectDirectory(worktree.directory) : directory;
+    if (worktree) await store.run('INSERT INTO worktree_metadata (id,project_id,task_id,agent_id,repository,directory,branch,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)', [randomUUID(), task.projectId, task.id, 'opencode', worktree.repository, workspace, worktree.branch, 'active', new Date().toISOString()]);
+    const session = await openCodeAdapter.createSession({ id: task.projectId, directory: workspace }, task.title, task.id);
     if (!session) throw new Error('OpenCode did not return a session');
-    await openCodeAdapter.submitTask(session.id, task.projectId, task.id, directory, task.description);
-    return { sessionId: session.id, workspaceRef: directory };
+    await openCodeAdapter.submitTask(session.id, task.projectId, task.id, workspace, task.description);
+    return { sessionId: session.id, workspaceRef: workspace, ...(worktree ? { strategy: 'git-worktree' } : {}) };
   },
   async (task) => {
-    if (task.assignedAgentId !== 'opencode' || !task.sessionId) throw new Error('This task has no cancellable agent session');
-    await openCodeAdapter.cancelSession(task.sessionId);
+    if (!task.sessionId) throw new Error('This task has no cancellable agent session');
+    if (task.assignedAgentId === 'codex') await codexAdapter.cancelSession(task.sessionId);
+    else if (task.assignedAgentId === 'opencode') await openCodeAdapter.cancelSession(task.sessionId);
+    else throw new Error('This task has no cancellable agent session');
   },
-  Number(process.env.DUALFORGE_MAX_CONCURRENT_TASKS ?? 1),
+  Number(process.env.DUALFORGE_MAX_CONCURRENT_TASKS ?? 2),
+  async (directory) => worktreeManager.canIsolate(directory),
 );
+for (const processRow of store.all<{ id: string; pid: number | null; agent_id: string; identity: string | null; started_at: string | null }>("SELECT id,pid,agent_id,identity,started_at FROM agent_processes WHERE status='running'")) {
+  let alive = false;
+  if (processRow.pid) {
+    try { process.kill(processRow.pid, 0); alive = true; }
+    catch (error) { alive = (error as NodeJS.ErrnoException).code === 'EPERM'; }
+  }
+  const identityMatches = alive && processRow.pid && processRow.started_at && processRow.identity
+    ? matchesPersistedProcessIdentity(processRow.pid, processRow.identity, processRow.started_at)
+    : false;
+  const status = !alive ? 'stopped' : identityMatches ? 'recovery-review' : 'identity-mismatch';
+  const detail = !alive ? 'Owned process was not running after backend restart.' : identityMatches ? 'Recorded executable and process start time match. Manual session review is required before adoption.' : 'A process exists at the recorded PID, but its executable or start identity could not be verified. It was left untouched.';
+  await store.run('UPDATE agent_processes SET status=?,last_error=?,stopped_at=CASE WHEN ? THEN stopped_at ELSE ? END WHERE id=?', [status, detail, alive ? 1 : 0, new Date().toISOString(), processRow.id]);
+}
 await taskCoordinator.recoverInterruptedTasks();
+bus.subscribe('TASK_COMPLETED', async (event) => {
+  const taskId = String(event.payload.taskId ?? '');
+  const current = store.all<{ project_id: string; directory: string; agent_id: string }>('SELECT project_id,directory,agent_id FROM worktree_metadata WHERE task_id=?', [taskId])[0];
+  if (!current) return;
+  const currentFiles = new Set(await worktreeManager.changedFiles(current.directory));
+  const siblings = store.all<{ task_id: string; directory: string; agent_id: string }>("SELECT task_id,directory,agent_id FROM worktree_metadata WHERE project_id=? AND task_id<>? AND status IN ('active','completed')", [current.project_id, taskId]);
+  for (const sibling of siblings) {
+    const siblingFiles = await worktreeManager.changedFiles(sibling.directory).catch(() => []);
+    for (const file of siblingFiles) if (currentFiles.has(file)) {
+      await taskCoordinator.recordConflict(current.project_id, file, `Tasks ${taskId} (${current.agent_id}) and ${sibling.task_id} (${sibling.agent_id}) changed the same file. Review both worktrees before integration.`, 'concurrent-change');
+    }
+  }
+  await store.run("UPDATE worktree_metadata SET status='completed',last_inspected_at=? WHERE task_id=?", [new Date().toISOString(), taskId]);
+});
 
 class HttpError extends Error {
   constructor(readonly statusCode: number, readonly code: string, message: string) { super(message); }
+}
+
+function matchesPersistedProcessIdentity(pid: number, rawIdentity: string, startedAt: string): boolean {
+  try {
+    const identity = JSON.parse(rawIdentity) as { executablePath?: unknown };
+    if (typeof identity.executablePath !== 'string' || !identity.executablePath) return false;
+    const actual = readProcessIdentity(pid);
+    return actual !== null && matchesProcessIdentity({ executablePath: identity.executablePath, startedAt }, actual);
+  } catch { return false; }
 }
 
 function isUniqueConstraint(error: unknown): boolean {
@@ -197,6 +280,17 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
   const method = request.method ?? 'GET';
   if (method === 'OPTIONS') { send(response, 204, {}); return; }
   if (url.pathname === '/api/health' && method === 'GET') { send(response, 200, { status: 'ok' }); return; }
+  if (url.pathname === '/api/desktop/shutdown' && method === 'POST') {
+    const expected = process.env.DUALFORGE_DESKTOP_SHUTDOWN_TOKEN ?? '';
+    const suppliedHeader = request.headers['x-dualforge-shutdown'];
+    const supplied = Array.isArray(suppliedHeader) ? suppliedHeader[0] ?? '' : suppliedHeader ?? '';
+    const expectedBuffer = Buffer.from(expected);
+    const suppliedBuffer = Buffer.from(supplied);
+    if (!expected || suppliedBuffer.length !== expectedBuffer.length || !timingSafeEqual(suppliedBuffer, expectedBuffer)) throw new HttpError(403, 'FORBIDDEN', 'Desktop shutdown token is invalid');
+    send(response, 202, { shuttingDown: true });
+    setTimeout(() => { void shutdown().then(() => process.exit(0), (error) => { console.error(error); process.exit(1); }); }, 25).unref();
+    return;
+  }
   if (url.pathname === '/api/bootstrap' && method === 'GET') {
     if (!request.headers.origin || !allowedOrigins.has(request.headers.origin)) throw new HttpError(403, 'FORBIDDEN', 'A local application origin is required');
     send(response, 200, { token: apiToken }); return;
@@ -317,6 +411,10 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
       if (!session) throw new HttpError(502, 'OPENCODE_SESSION_FAILED', 'OpenCode did not return a session');
       sessionId = session.id;
     }
+    const ownedSession = openCodeAdapter.getSession(sessionId);
+    if (!ownedSession || ownedSession.projectId !== project.id || ownedSession.directory !== canonical) {
+      throw new HttpError(403, 'SESSION_PROJECT_MISMATCH', 'OpenCode session does not belong to the active project');
+    }
     const task = await taskService.create(project.id, instruction.slice(0, 200), instruction);
     try {
       await openCodeAdapter.submitTask(sessionId, project.id, task.id, canonical, instruction);
@@ -331,6 +429,9 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
     const body = await readBody(request);
     const sessionId = String(body.sessionId ?? '');
     if (!sessionId) throw new HttpError(400, 'INVALID_SESSION', 'Session ID is required');
+    const project = getActiveProject();
+    const session = openCodeAdapter.getSession(sessionId);
+    if (!project || !session || session.projectId !== project.id) throw new HttpError(403, 'SESSION_PROJECT_MISMATCH', 'OpenCode session does not belong to the active project');
     try { await openCodeAdapter.cancelSession(sessionId); }
     catch (error) { throw new HttpError(502, 'OPENCODE_CANCEL_FAILED', error instanceof Error ? error.message : 'OpenCode cancellation failed'); }
     send(response, 200, { cancelled: true }); return;
@@ -338,6 +439,9 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
   if (url.pathname === '/api/opencode/history' && method === 'GET') {
     const sessionId = url.searchParams.get('sessionId');
     if (!sessionId) throw new HttpError(400, 'INVALID_SESSION', 'Session ID is required');
+    const project = getActiveProject();
+    const session = openCodeAdapter.getSession(sessionId);
+    if (!project || !session || session.projectId !== project.id) throw new HttpError(403, 'SESSION_PROJECT_MISMATCH', 'OpenCode session does not belong to the active project');
     try { send(response, 200, await openCodeAdapter.getHistory(sessionId)); return; }
     catch (error) { throw new HttpError(502, 'OPENCODE_HISTORY_FAILED', error instanceof Error ? error.message : 'OpenCode history is unavailable'); }
   }
@@ -397,6 +501,10 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
     if (!adapter.isConnected) throw new HttpError(409, 'AGENT_DISCONNECTED', 'Connect the agent first');
     if (adapter === openCodeAdapter) {
       send(response, 201, await openCodeAdapter.createSession(project, project.name)); return;
+    }
+    if (adapter === codexAdapter) {
+      const codexSession = await codexAdapter.createSession(project.id, project.directory);
+      send(response, 201, codexSession); return;
     }
     await persistAgentDescriptor((await agentManager.discoverAll()).find((agent) => agent.id === agentId)!);
     const adapterSession = await adapter.startSession(project.directory);
@@ -521,6 +629,7 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
     if (!conflict.resolved_at) {
       await store.run('UPDATE conflict_records SET resolved_at=? WHERE id=?', [new Date().toISOString(), conflictId]);
       await bus.emit('CONFLICT_RESOLVED', { conflictId, projectId: conflict.project_id });
+      await taskCoordinator.schedule();
     }
     send(response, 200, { acknowledged: true, conflictId }); return;
   }
@@ -540,16 +649,84 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
     send(response, 200, { project: getActiveProject() ?? null, agents, tasks: taskCoordinator.listTasks(projectId), changes, conflicts, messages, maxConcurrency: taskCoordinator.concurrencyLimit });
     return;
   }
+  const reviewRequest = url.pathname.match(/^\/api\/coordination\/tasks\/([^/]+)\/review$/);
+  if (reviewRequest && method === 'POST') {
+    const taskId = decodeURIComponent(reviewRequest[1]!);
+    const original = taskCoordinator.getTask(taskId);
+    if (!original || original.status !== 'completed') throw new HttpError(409, 'TASK_NOT_REVIEWABLE', 'Only completed tasks can be reviewed');
+    const worktree = store.all<{ directory: string }>('SELECT directory FROM worktree_metadata WHERE task_id=?', [taskId])[0];
+    if (!worktree) throw new HttpError(409, 'REVIEW_ARTIFACT_UNAVAILABLE', 'A Git worktree diff is required for cross-agent review');
+    const body = await readBody(request);
+    const candidates = (await agentManager.discoverAll()).filter((agent) => agent.id !== original.assignedAgentId && agent.supportLevel === 'supported' && agent.available && agent.capabilities.includes('task-submission'));
+    const reviewerId = typeof body.agentId === 'string' ? body.agentId : candidates[0]?.id;
+    if (!reviewerId || !candidates.some((agent) => agent.id === reviewerId)) throw new HttpError(409, 'REVIEWER_UNAVAILABLE', 'No other authenticated coding agent is available for review');
+    const artifact = await worktreeManager.reviewArtifact(worktree.directory);
+    if (!artifact.files.length) throw new HttpError(409, 'REVIEW_ARTIFACT_EMPTY', 'The task worktree has no file changes to review');
+    const review = await taskCoordinator.createAssignedTask({
+      projectId: original.projectId, agentId: reviewerId, title: `Review: ${original.title}`,
+      description: `Review the completed work from ${original.assignedAgentId}. Report concrete defects and suggested corrections. Do not modify files.\n\nChanged files:\n${artifact.files.join('\n')}\n\nDiff artifact:\n${artifact.diff || '(No tracked diff available)'}`,
+      dependencies: [taskId], executionMode: 'parallel', idempotencyKey: `review:${taskId}:${reviewerId}`,
+    });
+    await store.run('INSERT INTO collaboration_messages (id,source_agent_id,destination_agent_id,project_id,task_id,timestamp,type,summary,artifact_references,correlation_id) VALUES (?,?,?,?,?,?,?,?,?,?)', [randomUUID(), original.assignedAgentId, reviewerId, original.projectId, taskId, new Date().toISOString(), 'REVIEW_REQUESTED', `Review requested from ${reviewerId} for task ${taskId}.`, JSON.stringify([`worktree:${worktree.directory}`, ...artifact.files]), taskId]);
+    await bus.emit('COLLABORATION_MESSAGE', { id: randomUUID(), projectId: original.projectId, taskId, sourceAgentId: original.assignedAgentId, destinationAgentId: reviewerId, timestamp: new Date().toISOString(), type: 'REVIEW_REQUESTED', summary: `Review requested from ${reviewerId}.`, artifactReferences: artifact.files, correlationId: taskId });
+    send(response, 202, { task: review, artifactFiles: artifact.files }); return;
+  }
+  const correctionRequest = url.pathname.match(/^\/api\/coordination\/tasks\/([^/]+)\/correction$/);
+  if (correctionRequest && method === 'POST') {
+    const taskId = decodeURIComponent(correctionRequest[1]!);
+    const original = taskCoordinator.getTask(taskId);
+    if (!original || original.status !== 'completed') throw new HttpError(409, 'TASK_NOT_CORRECTABLE', 'Only completed tasks can receive a correction task');
+    if (!original.assignedAgentId) throw new HttpError(409, 'TASK_AGENT_MISSING', 'The original task has no assigned coding agent');
+    const body = await readBody(request);
+    const instructions = String(body.instructions ?? '').trim();
+    if (!instructions || instructions.length > 20000) throw new HttpError(400, 'INVALID_CORRECTION', 'Correction instructions must contain 1–20000 characters');
+    const correction = await taskCoordinator.createAssignedTask({ projectId: original.projectId, agentId: original.assignedAgentId, title: `Correction: ${original.title}`, description: instructions, dependencies: [taskId], executionMode: 'parallel', idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : `correction:${taskId}:${randomUUID()}` });
+    await store.run('INSERT INTO collaboration_messages (id,source_agent_id,destination_agent_id,project_id,task_id,timestamp,type,summary,artifact_references,correlation_id) VALUES (?,?,?,?,?,?,?,?,?,?)', [randomUUID(), typeof body.sourceAgentId === 'string' ? body.sourceAgentId : null, original.assignedAgentId, original.projectId, taskId, new Date().toISOString(), 'CORRECTION_REQUESTED', instructions.slice(0, 2000), JSON.stringify([`task:${correction.id}`]), taskId]);
+    send(response, 202, { task: correction }); return;
+  }
+  const workspaceInspection = url.pathname.match(/^\/api\/coordination\/tasks\/([^/]+)\/workspace$/);
+  if (workspaceInspection && method === 'GET') {
+    const taskId = decodeURIComponent(workspaceInspection[1]!);
+    const metadata = store.all<Record<string, unknown>>('SELECT * FROM worktree_metadata WHERE task_id=?', [taskId])[0];
+    if (!metadata) throw new HttpError(404, 'WORKTREE_NOT_FOUND', 'Task has no isolated Git worktree');
+    const artifact = await worktreeManager.reviewArtifact(String(metadata.directory));
+    send(response, 200, { worktree: metadata, files: artifact.files, diff: artifact.diff }); return;
+  }
+  const workspaceIntegration = url.pathname.match(/^\/api\/coordination\/tasks\/([^/]+)\/workspace\/integrate$/);
+  if (workspaceIntegration && method === 'POST') {
+    const taskId = decodeURIComponent(workspaceIntegration[1]!);
+    const task = taskCoordinator.getTask(taskId);
+    if (!task || task.status !== 'completed') throw new HttpError(409, 'TASK_NOT_INTEGRABLE', 'Only completed tasks can be integrated');
+    const review = store.all<{ id: string }>("SELECT id FROM collaboration_messages WHERE task_id=? AND type='REVIEW_COMPLETED' ORDER BY timestamp DESC LIMIT 1", [taskId])[0];
+    if (!review) throw new HttpError(409, 'REVIEW_REQUIRED', 'A completed cross-agent review is required before integration');
+    const metadata = store.all<{ directory: string }>('SELECT directory FROM worktree_metadata WHERE task_id=?', [taskId])[0];
+    const project = store.all<{ directory: string }>('SELECT directory FROM projects WHERE id=?', [task.projectId])[0];
+    if (!metadata || !project) throw new HttpError(404, 'WORKTREE_NOT_FOUND', 'Task worktree or project is unavailable');
+    try {
+      const result = await worktreeManager.integrate(metadata.directory, project.directory);
+      await store.run("UPDATE worktree_metadata SET status='integrated',last_inspected_at=? WHERE task_id=?", [new Date().toISOString(), taskId]);
+      const timestamp = new Date().toISOString();
+      const summary = `Reviewed changes were staged in the canonical ${result.targetBranch} worktree.`;
+      const messageId = randomUUID();
+      await store.run('INSERT INTO collaboration_messages (id,source_agent_id,destination_agent_id,project_id,task_id,timestamp,type,summary,artifact_references,correlation_id) VALUES (?,?,?,?,?,?,?,?,?,?)', [messageId, null, null, task.projectId, taskId, timestamp, 'TASK_PROGRESS', summary, JSON.stringify(result.files), taskId]);
+      await bus.emit('COLLABORATION_MESSAGE', { id: messageId, projectId: task.projectId, taskId, sourceAgentId: null, destinationAgentId: null, timestamp, type: 'TASK_PROGRESS', summary, artifactReferences: result.files, correlationId: taskId });
+      send(response, 200, result); return;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Worktree integration failed';
+      await taskCoordinator.recordConflict(task.projectId, null, message, 'concurrent-change');
+      throw new HttpError(409, 'WORKTREE_INTEGRATION_CONFLICT', message);
+    }
+  }
   if (url.pathname === '/api/coordination/tasks' && method === 'POST') {
     const body = await readBody(request);
     for (const agent of await agentManager.discoverAll()) await persistAgentDescriptor(agent);
     const dependencies = Array.isArray(body.dependencies) ? body.dependencies.map((value) => String(value)) : [];
-    const executionMode = body.executionMode === 'parallel' ? 'parallel' : body.executionMode === 'sequential' || body.executionMode === undefined ? 'sequential' : String(body.executionMode);
+    const executionMode = body.executionMode === 'parallel' || body.executionMode === 'dependency-aware' ? body.executionMode : body.executionMode === 'sequential' || body.executionMode === undefined ? 'sequential' : String(body.executionMode);
     try {
       const task = await taskCoordinator.createAssignedTask({
         projectId: String(body.projectId ?? ''), title: String(body.title ?? ''), description: String(body.description ?? ''),
         agentId: String(body.agentId ?? ''), dependencies, priority: body.priority === undefined ? 0 : Number(body.priority),
-        executionMode: executionMode as 'sequential' | 'parallel', ...(typeof body.idempotencyKey === 'string' ? { idempotencyKey: body.idempotencyKey } : {}),
+        executionMode: executionMode as 'sequential' | 'parallel' | 'dependency-aware', ...(typeof body.idempotencyKey === 'string' ? { idempotencyKey: body.idempotencyKey } : {}),
       });
       send(response, task.status === 'running' || task.status === 'in_progress' ? 202 : 201, task);
     } catch (error) {

@@ -85,6 +85,21 @@ describe('Task coordinator', () => {
     expect(ctx.store.all('SELECT * FROM conflict_records')).toHaveLength(0);
   });
 
+  it('dispatches same-project parallel tasks when worktree isolation is available', async () => {
+    const ctx = await setup(); activeStores.push(ctx);
+    const coordinator = new TaskCoordinator(ctx.store, ctx.bus, ctx.service, async (task) => {
+      ctx.dispatched.push(task.id);
+      return { sessionId: `session-${task.id}`, workspaceRef: `${task.workspaceRef}-${task.id}`, strategy: 'git-worktree' };
+    }, async () => undefined, 2, async () => true);
+    const first = await coordinator.createAssignedTask({ projectId: 'p1', agentId: 'opencode', title: 'Backend task', description: 'Implement backend', executionMode: 'parallel' });
+    const second = await coordinator.createAssignedTask({ projectId: 'p1', agentId: 'opencode', title: 'Frontend task', description: 'Implement frontend', executionMode: 'parallel' });
+    expect(first.status).toBe('running');
+    expect(second.status).toBe('running');
+    expect(ctx.dispatched).toEqual([first.id, second.id]);
+    expect(ctx.store.all<{ strategy: string }>('SELECT strategy FROM workspace_associations WHERE project_id=?', ['p1']).every((row) => row.strategy === 'git-worktree')).toBe(true);
+    expect(ctx.store.all('SELECT * FROM conflict_records')).toHaveLength(0);
+  });
+
   it('persists a blocked task instead of pretending Freebuff can accept work', async () => {
     const ctx = await setup(); activeStores.push(ctx);
     const now = new Date().toISOString();

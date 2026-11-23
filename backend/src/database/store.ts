@@ -1,5 +1,5 @@
 import initSqlJs, { type Database, type SqlJsStatic } from 'sql.js';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -69,6 +69,28 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 5,
+    apply: (database) => database.run(`
+      CREATE TABLE IF NOT EXISTS codex_sessions (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, directory TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, last_error TEXT);
+      CREATE INDEX IF NOT EXISTS idx_codex_sessions_project_status ON codex_sessions(project_id,status);
+      CREATE INDEX IF NOT EXISTS idx_agent_processes_agent_status ON agent_processes(agent_id,status);
+    `),
+  },
+  {
+    version: 6,
+    apply: (database) => database.run(`
+      CREATE TABLE IF NOT EXISTS worktree_metadata (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE, agent_id TEXT NOT NULL REFERENCES agents(id), repository TEXT NOT NULL, directory TEXT NOT NULL UNIQUE, branch TEXT NOT NULL UNIQUE, status TEXT NOT NULL, created_at TEXT NOT NULL, last_inspected_at TEXT);
+      CREATE INDEX IF NOT EXISTS idx_worktrees_project ON worktree_metadata(project_id,status);
+    `),
+  },
+  {
+    version: 7,
+    apply: (database) => {
+      const columns = database.exec('PRAGMA table_info(agent_processes)').flatMap((result) => result.values.map((column) => String(column[1])));
+      if (!columns.includes('identity')) database.run('ALTER TABLE agent_processes ADD COLUMN identity TEXT');
+    },
+  },
 ];
 
 type SqlValue = string | number | null | Uint8Array;
@@ -77,16 +99,23 @@ export class SqliteStore {
   private db!: Database;
   private SQL!: SqlJsStatic;
   private pendingSave: Promise<void> = Promise.resolve();
+  private lockPath = '';
+  private lockOwned = false;
   private constructor(private readonly filePath: string) {}
 
   static async open(filePath: string): Promise<SqliteStore> {
     const store = new SqliteStore(filePath);
     store.SQL = await initSqlJs();
     await mkdir(path.dirname(filePath), { recursive: true });
+    store.lockPath = `${filePath}.writer-lock`;
+    await store.acquireWriterLock();
     try {
       store.db = new store.SQL.Database(new Uint8Array(await readFile(filePath)));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Database file is unreadable or corrupt', { cause: error });
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        await store.releaseWriterLock();
+        throw new Error('Database file is unreadable or corrupt', { cause: error });
+      }
       store.db = new store.SQL.Database();
     }
     store.db.run('PRAGMA foreign_keys = ON');
@@ -104,11 +133,57 @@ export class SqliteStore {
       } catch (error) {
         store.db.run('ROLLBACK');
         store.db.close();
+        await store.releaseWriterLock();
         throw error;
       }
     }
-    await store.save();
-    return store;
+    try {
+      await store.save();
+      return store;
+    } catch (error) {
+      store.db.close();
+      await store.releaseWriterLock();
+      throw error;
+    }
+  }
+
+  private async acquireWriterLock(): Promise<void> {
+    const owner = JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const handle = await open(this.lockPath, 'wx', 0o600);
+        await handle.writeFile(owner, 'utf8');
+        await handle.sync();
+        await handle.close();
+        this.lockOwned = true;
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        let existingPid: number | null = null;
+        try {
+          const metadata = JSON.parse(await readFile(this.lockPath, 'utf8')) as { pid?: unknown };
+          if (Number.isSafeInteger(metadata.pid) && Number(metadata.pid) > 0) existingPid = Number(metadata.pid);
+        } catch { /* An unreadable lock is treated as owned and is never removed. */ }
+        if (existingPid === null || isProcessAlive(existingPid)) {
+          throw new Error(`Database is already owned by another DualForge writer (lock: ${this.lockPath})`);
+        }
+        await unlink(this.lockPath).catch((unlinkError) => {
+          if ((unlinkError as NodeJS.ErrnoException).code !== 'ENOENT') throw unlinkError;
+        });
+      }
+    }
+    throw new Error(`Could not acquire database writer lock: ${this.lockPath}`);
+  }
+
+  private async releaseWriterLock(): Promise<void> {
+    if (!this.lockOwned) return;
+    this.lockOwned = false;
+    try {
+      const metadata = JSON.parse(await readFile(this.lockPath, 'utf8')) as { pid?: number };
+      if (metadata.pid === process.pid) await unlink(this.lockPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
   }
 
   all<T>(sql: string, params: unknown[] = []): T[] {
@@ -161,8 +236,17 @@ export class SqliteStore {
   }
 
   async close(): Promise<void> {
-    await this.flush();
-    await this.save();
-    this.db.close();
+    try {
+      await this.flush();
+      await this.save();
+    } finally {
+      this.db.close();
+      await this.releaseWriterLock();
+    }
   }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
 }

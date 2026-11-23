@@ -53,7 +53,7 @@ describe('SQLite persistence and migrations', () => {
     const upgraded = await SqliteStore.open(location.file);
     expect(upgraded.all<{ name: string }>('SELECT name FROM projects WHERE id=?', ['legacy'])[0]?.name).toBe('Legacy');
     expect(upgraded.all<{ name: string }>('PRAGMA table_info(agents)').some((row) => row.name === 'command')).toBe(true);
-    expect(upgraded.all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version').map((row) => row.version)).toEqual([1, 2, 3, 4]);
+    expect(upgraded.all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version').map((row) => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
     await upgraded.close();
     await rm(location.directory, { recursive: true, force: true });
   });
@@ -70,10 +70,24 @@ describe('SQLite persistence and migrations', () => {
     expect(second.all<{ type: string }>('SELECT type FROM events WHERE id=?', ['e1'])[0]?.type).toBe('AGENT_DISCOVERED');
     expect(second.all('SELECT name FROM sqlite_master WHERE type="table" AND name="agent_sessions"')).toHaveLength(1);
     expect(second.all('SELECT name FROM sqlite_master WHERE type="table" AND name="opencode_sessions"')).toHaveLength(1);
-    expect(second.all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version').map((row) => row.version)).toEqual([1, 2, 3, 4]);
+    expect(second.all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version').map((row) => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
     const migrationVersions = second.all<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version');
-    expect(migrationVersions.map((row) => row.version)).toEqual([1, 2, 3, 4]);
+    expect(migrationVersions.map((row) => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
     await second.close();
+    await rm(location.directory, { recursive: true, force: true });
+  });
+
+  it('rejects a second writer and recovers a stale lock', async () => {
+    const location = await temporaryDatabase();
+    const first = await SqliteStore.open(location.file);
+    await expect(SqliteStore.open(location.file)).rejects.toThrow('already owned');
+    await first.close();
+    const lockPath = `${location.file}.writer-lock`;
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(lockPath, JSON.stringify({ pid: 2147483647, acquiredAt: 'stale' }));
+    const recovered = await SqliteStore.open(location.file);
+    expect(recovered.all('SELECT version FROM schema_migrations')).toHaveLength(7);
+    await recovered.close();
     await rm(location.directory, { recursive: true, force: true });
   });
 

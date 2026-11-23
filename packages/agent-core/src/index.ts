@@ -8,6 +8,8 @@ export interface AgentDiscoveryResult {
   detected: boolean;
   executablePath: string | null;
   message: string;
+  version?: string | null;
+  authenticated?: boolean;
 }
 
 export interface AgentAdapter {
@@ -95,11 +97,13 @@ export class AgentManager {
         integrationType: adapter.integrationType,
         detectionState: result.detected ? 'detected' : 'not-found',
         connectionStatus: adapter.isConnected ? 'connected' : 'disconnected',
-        supportLevel: adapter.supportLevel ?? (adapter.integrationType === 'mock' ? 'limited' : 'unsupported'),
+        supportLevel: result.authenticated === false ? 'limited' : adapter.supportLevel ?? (adapter.integrationType === 'mock' ? 'limited' : 'unsupported'),
         executablePath: result.executablePath,
         capabilities: adapter.capabilities,
         available: result.detected,
         updatedAt: new Date().toISOString(),
+        ...(result.version !== undefined ? { version: result.version } : {}),
+        ...(result.authenticated !== undefined ? { integrationDetails: result.authenticated ? 'Authentication ready' : 'Authentication required' } : {}),
         ...(adapter.integrationDetails ? { integrationDetails: adapter.integrationDetails } : {}),
       };
     }));

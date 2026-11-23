@@ -2,7 +2,7 @@ export type AgentDetectionState = 'unknown' | 'not-found' | 'detected';
 export type AgentConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 export type AgentSupportLevel = 'unsupported' | 'limited' | 'supported';
 export type AgentCapability = 'task-submission' | 'streaming-output' | 'cancellation' | 'session-discovery' | 'process-management';
-export type ExecutionMode = 'sequential' | 'parallel';
+export type ExecutionMode = 'sequential' | 'parallel' | 'dependency-aware';
 
 export interface Project {
   id: string;

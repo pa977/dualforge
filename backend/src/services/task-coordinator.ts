@@ -15,7 +15,7 @@ export interface AssignTaskInput {
   idempotencyKey?: string;
 }
 
-export interface TaskDispatchResult { sessionId: string; workspaceRef: string; }
+export interface TaskDispatchResult { sessionId: string; workspaceRef: string; strategy?: string; }
 export type TaskDispatcher = (task: DevelopmentTask & { workspaceRef: string }) => Promise<TaskDispatchResult>;
 export type TaskCanceller = (task: DevelopmentTask) => Promise<void>;
 
@@ -42,6 +42,7 @@ export class TaskCoordinator {
     private readonly dispatch: TaskDispatcher,
     private readonly cancel: TaskCanceller,
     maxConcurrency = 1,
+    private readonly canIsolateProject: (directory: string) => Promise<boolean> = async () => false,
   ) {
     this.maxConcurrency = Number.isFinite(maxConcurrency) ? Math.max(1, Math.min(4, Math.trunc(maxConcurrency))) : 1;
     this.events.subscribe('TASK_UPDATED', (event) => {
@@ -67,13 +68,13 @@ export class TaskCoordinator {
     const title = input.title.trim().slice(0, 200);
     const description = input.description.trim().slice(0, 20000);
     const agentId = input.agentId.trim();
-    const mode = input.executionMode ?? 'sequential';
+    let mode = input.executionMode ?? 'sequential';
     const priority = input.priority ?? 0;
     const idempotencyKey = input.idempotencyKey?.trim() || null;
     if (!title) throw new Error('Task title is required');
     if (!description) throw new Error('Task description is required');
     if (!agentId || agentId.length > 80) throw new Error('Agent ID is required');
-    if (mode !== 'sequential' && mode !== 'parallel') throw new Error('Execution mode must be sequential or parallel');
+    if (mode !== 'sequential' && mode !== 'parallel' && mode !== 'dependency-aware') throw new Error('Execution mode must be sequential, parallel, or dependency-aware');
     if (!Number.isInteger(priority) || priority < -100 || priority > 100) throw new Error('Priority must be an integer from -100 to 100');
     if (idempotencyKey && idempotencyKey.length > 120) throw new Error('Idempotency key cannot exceed 120 characters');
 
@@ -83,7 +84,7 @@ export class TaskCoordinator {
     }
     const dependencies = [...new Set(input.dependencies ?? [])];
     if (dependencies.length > 50 || dependencies.some((id) => !id || id.length > 80)) throw new Error('A task may have up to 50 valid dependencies');
-    const project = this.store.all<{ id: string }>('SELECT id FROM projects WHERE id=?', [input.projectId])[0];
+    const project = this.store.all<{ id: string; directory: string }>('SELECT id,directory FROM projects WHERE id=?', [input.projectId])[0];
     if (!project) throw new Error('Project not found');
     for (const dependencyId of dependencies) {
       const dependency = this.store.all<{ project_id: string }>('SELECT project_id FROM tasks WHERE id=?', [dependencyId])[0];
@@ -194,9 +195,13 @@ export class TaskCoordinator {
   async recoverInterruptedTasks(): Promise<number> {
     const interrupted = this.store.all<TaskRow>("SELECT * FROM tasks WHERE status IN ('running','in_progress')");
     for (const row of interrupted) {
-      const reason = 'Backend restarted while this task was running. Review the agent session and file changes before creating a replacement task.';
+      const processId = row.assigned_agent_id === 'codex' ? `codex-task:${row.id}` : null;
+      const ownedProcess = processId ? this.store.all<{ pid: number | null }>('SELECT pid FROM agent_processes WHERE id=?', [processId])[0] : undefined;
+      const processSurvives = Boolean(ownedProcess?.pid && isProcessAlive(ownedProcess.pid));
+      const reason = `Backend restarted while this task was running${processSurvives ? ' and its recorded agent process may still be alive' : ''}. Review process identity, session, and file changes before creating a replacement task.`;
       await this.store.run('UPDATE tasks SET status=\'blocked\',error=?,updated_at=? WHERE id=?', [reason, new Date().toISOString(), row.id]);
       await this.store.run('UPDATE task_assignments SET status=\'blocked\',updated_at=? WHERE task_id=? AND status IN (\'assigned\',\'running\',\'in_progress\')', [new Date().toISOString(), row.id]);
+      if (processId && ownedProcess) await this.store.run('UPDATE agent_processes SET status=?,last_error=?,stopped_at=CASE WHEN ? THEN stopped_at ELSE ? END WHERE id=?', [processSurvives ? 'recovery-review' : 'stopped', reason, processSurvives ? 1 : 0, new Date().toISOString(), processId]);
       await this.store.run('UPDATE workspace_associations SET released_at=? WHERE task_id=? AND released_at IS NULL', [new Date().toISOString(), row.id]);
       await this.events.emit('TASK_BLOCKED', { taskId: row.id, projectId: row.project_id, reason });
       await this.events.emit('TASK_UPDATED', { taskId: row.id, status: 'blocked' });
@@ -221,8 +226,12 @@ export class TaskCoordinator {
       const inFlight = this.store.all<TaskRow>("SELECT * FROM tasks WHERE status IN ('running','in_progress')");
       const sameProject = inFlight.filter((task) => task.project_id === row.project_id);
       if (sameProject.length) {
-        if (row.execution_mode === 'parallel') await this.noteSharedWorkspaceConflict(row);
-        continue;
+        const project = this.store.all<{ directory: string }>('SELECT directory FROM projects WHERE id=?', [row.project_id])[0];
+        const isolatedParallel = row.execution_mode === 'parallel' && sameProject.every((task) => task.execution_mode === 'parallel') && project && await this.canIsolateProject(project.directory);
+        if (!isolatedParallel) {
+          if (row.execution_mode === 'parallel') await this.noteSharedWorkspaceConflict(row);
+          continue;
+        }
       }
       if (inFlight.length >= this.maxConcurrency) continue;
       await this.start(row);
@@ -245,7 +254,7 @@ export class TaskCoordinator {
       await this.store.run('UPDATE tasks SET session_id=?,workspace_ref=?,updated_at=? WHERE id=?', [dispatched.sessionId, dispatched.workspaceRef, completedAt, row.id]);
       await this.store.run('UPDATE task_assignments SET session_id=?,updated_at=? WHERE task_id=?', [dispatched.sessionId, completedAt, row.id]);
       const latest = this.getTask(row.id);
-      await this.store.run('INSERT INTO workspace_associations (id,project_id,agent_id,task_id,workspace_ref,strategy,created_at,released_at) VALUES (?,?,?,?,?,?,?,?)', [randomUUID(), row.project_id, row.assigned_agent_id, row.id, dispatched.workspaceRef, 'shared', completedAt, latest && terminal.has(latest.status) ? completedAt : null]);
+      await this.store.run('INSERT INTO workspace_associations (id,project_id,agent_id,task_id,workspace_ref,strategy,created_at,released_at) VALUES (?,?,?,?,?,?,?,?)', [randomUUID(), row.project_id, row.assigned_agent_id, row.id, dispatched.workspaceRef, dispatched.strategy ?? 'shared', completedAt, latest && terminal.has(latest.status) ? completedAt : null]);
       await this.store.run('UPDATE conflict_records SET resolved_at=? WHERE task_id=? AND kind=\'shared-workspace\' AND resolved_at IS NULL', [completedAt, row.id]);
     } catch (error) {
       const reason = error instanceof Error ? error.message.slice(0, 2000) : 'Task dispatch failed';
@@ -262,6 +271,15 @@ export class TaskCoordinator {
     const messageType = task.status === 'completed' ? 'TASK_COMPLETED' : task.status === 'failed' ? 'TASK_FAILED' : 'TASK_PROGRESS';
     const summary = task.status === 'failed' ? task.error ?? 'Task failed.' : `Task ${task.status}.`;
     await this.recordMessage(task.id, task.projectId, task.assignedAgentId, messageType, summary, []);
+    if (task.title.startsWith('Review:') && task.dependencies?.length) {
+      const reviewText = this.store.all<{ payload: string }>("SELECT payload FROM events WHERE type='AGENT_OUTPUT' ORDER BY timestamp DESC LIMIT 500")
+        .map((row) => safePayload(row.payload))
+        .find((payload) => payload.taskId === task.id)?.output;
+      await this.recordMessage(task.dependencies[0]!, task.projectId, task.assignedAgentId, 'REVIEW_COMPLETED', task.status === 'completed' ? String(reviewText ?? 'Review completed without a captured summary.').slice(0, 2000) : `Review task ${task.status}: ${task.error ?? 'no details'}`, [`task:${task.id}`]);
+    }
+    if (task.title.startsWith('Correction:') && task.dependencies?.length) {
+      await this.recordMessage(task.dependencies[0]!, task.projectId, task.assignedAgentId, task.status === 'completed' ? 'TASK_COMPLETED' : 'TASK_FAILED', `Correction task ${task.status}${task.error ? `: ${task.error}` : '.'}`, [`task:${task.id}`, ...(task.workspaceRef ? [`workspace:${task.workspaceRef}`] : [])]);
+    }
     await this.schedule();
   }
 
@@ -312,4 +330,14 @@ function parseJsonArray(value: string): string[] {
     const parsed: unknown = JSON.parse(value);
     return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
   } catch { return []; }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+function safePayload(value: string): Record<string, unknown> {
+  try { const payload: unknown = JSON.parse(value); return payload && typeof payload === 'object' ? payload as Record<string, unknown> : {}; }
+  catch { return {}; }
 }

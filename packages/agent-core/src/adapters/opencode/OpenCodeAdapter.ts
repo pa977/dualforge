@@ -20,7 +20,7 @@ export interface OpenCodeAdapterOptions {
   persistSession?: (session: ReturnType<OpenCodeSessionManager['toAgentSession']>, remoteSessionId: string, directory: string, taskId: string | null, status: string, lastOutput: string) => Promise<void>;
   persistProcess?: (status: OpenCodeOwnedProcessStatus) => Promise<void>;
   initialSessions?: OpenCodeSessionStatus[];
-  persistTaskStatus?: (taskId: string, status: 'in_progress' | 'failed' | 'cancelled') => Promise<void>;
+  persistTaskStatus?: (taskId: string, status: 'in_progress' | 'failed' | 'cancelled', reason?: string) => Promise<void>;
   completeTask?: (taskId: string, projectId: string, sessionId: string, agentId: string) => Promise<void>;
   emit: (event: EventType, payload: Record<string, unknown>) => Promise<void>;
 }
@@ -65,6 +65,7 @@ export class OpenCodeAdapter implements AgentAdapter {
 
   get isConnected(): boolean { return this.connected; }
   get activeSession(): ReturnType<OpenCodeSessionManager['get']> { return this.sessions?.list().find((session) => session.status === 'running' || session.status === 'idle'); }
+  getSession(sessionId: string): OpenCodeSessionStatus | undefined { return this.sessions?.get(sessionId); }
   get processStatus() { return this.processManager.getStatus(); }
   get stdout(): string { return this.processManager.getOutput().stdout; }
   get stderr(): string { return this.processManager.getOutput().stderr; }
@@ -163,7 +164,7 @@ export class OpenCodeAdapter implements AgentAdapter {
     } catch (error) {
       const failed = this.sessions.update(sessionId, { status: 'failed', endedAt: new Date().toISOString() });
       await this.options.persistSession?.(this.sessions.toAgentSession(failed), failed.openCodeSessionId, canonical, taskId, failed.status, failed.lastOutput);
-      await this.options.persistTaskStatus?.(taskId, 'failed');
+      await this.options.persistTaskStatus?.(taskId, 'failed', error instanceof Error ? error.message : 'OpenCode task submission failed');
       this.lastError = error instanceof Error ? error.message : 'OpenCode task submission failed';
       await this.options.emit('AGENT_ERROR', { agentId: this.id, projectId, sessionId, taskId, message: this.lastError });
       throw error;
@@ -288,7 +289,7 @@ export class OpenCodeAdapter implements AgentAdapter {
       if (mapped.type === 'AGENT_ERROR') {
         if (session.status === 'running') {
           updatedSession = this.sessions!.update(session.id, { status: 'failed', endedAt: new Date().toISOString() });
-          if (session.taskId) await this.options.persistTaskStatus?.(session.taskId, 'failed');
+          if (session.taskId) await this.options.persistTaskStatus?.(session.taskId, 'failed', (mapped.payload as { message?: string }).message);
         }
         this.lastError = (mapped.payload as { message?: string }).message ?? this.lastError;
       }
@@ -345,7 +346,7 @@ export class OpenCodeAdapter implements AgentAdapter {
   private async failFromPermission(session: OpenCodeSessionStatus, error: unknown): Promise<void> {
     this.lastError = error instanceof Error ? error.message : 'OpenCode permission request could not be answered';
     const failed = this.sessions!.update(session.id, { status: 'failed', endedAt: new Date().toISOString() });
-    if (session.taskId) await this.options.persistTaskStatus?.(session.taskId, 'failed');
+    if (session.taskId) await this.options.persistTaskStatus?.(session.taskId, 'failed', error instanceof Error ? error.message : 'OpenCode reported a task failure');
     await this.options.persistSession?.(this.sessions!.toAgentSession(failed), failed.openCodeSessionId, failed.directory, failed.taskId, failed.status, failed.lastOutput);
     await this.options.emit('AGENT_ERROR', { agentId: this.id, projectId: session.projectId, sessionId: session.id, taskId: session.taskId, message: this.lastError });
   }

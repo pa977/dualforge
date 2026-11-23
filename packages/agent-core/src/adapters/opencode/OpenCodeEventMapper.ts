@@ -61,8 +61,11 @@ export function mapOpenCodeEvent(input: unknown, context: OpenCodeEventContext):
 }
 
 function safeMessage(properties: Record<string, unknown>): string {
-  const error = properties.error;
-  if (typeof error === 'string') return error.slice(0, 2000);
-  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') return error.message.slice(0, 2000);
-  return 'OpenCode reported an error';
+  const candidates = [properties.error, properties.message, (properties.info as Record<string, unknown> | undefined)?.error];
+  for (const error of candidates) {
+    if (typeof error === 'string' && error.trim()) return error.slice(0, 2000);
+    if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') return error.message.slice(0, 2000);
+  }
+  const detail = JSON.stringify(properties);
+  return detail && detail !== '{}' ? `OpenCode reported an error: ${detail}`.slice(0, 2000) : 'OpenCode reported an error';
 }
