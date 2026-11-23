@@ -1,0 +1,168 @@
+import initSqlJs, { type Database, type SqlJsStatic } from 'sql.js';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+const initialSchema = `
+CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, directory TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_opened_at TEXT, is_active INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0, 1)));
+CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, integration_type TEXT NOT NULL, detection_state TEXT NOT NULL, connection_status TEXT NOT NULL, support_level TEXT NOT NULL, executable_path TEXT, capabilities TEXT NOT NULL, available INTEGER NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_sessions (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL, status TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT);
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assigned_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, type TEXT NOT NULL, payload TEXT NOT NULL, timestamp TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS supervisor_settings (id INTEGER PRIMARY KEY CHECK (id = 1), provider TEXT NOT NULL, endpoint TEXT NOT NULL, model TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workspace_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_project_status ON tasks(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_sessions_agent_status ON agent_sessions(agent_id, status);
+INSERT OR IGNORE INTO supervisor_settings (id, provider, endpoint, model) VALUES (1, 'ollama', 'http://127.0.0.1:11434', 'gemma3:1b');
+`;
+
+interface Migration { version: number; apply(database: Database): void; }
+const migrations: Migration[] = [
+  { version: 1, apply: (database) => database.run(initialSchema) },
+  {
+    version: 2,
+    apply: (database) => {
+      const columns = database.exec('PRAGMA table_info(agents)').flatMap((result) => result.values.map((column) => String(column[1])));
+      if (!columns.includes('command')) database.run('ALTER TABLE agents ADD COLUMN command TEXT');
+      const multipleActive = database.exec('SELECT id FROM projects WHERE is_active = 1 ORDER BY last_opened_at DESC, created_at DESC');
+      const activeIds = multipleActive.flatMap((result) => result.values.map((row) => row[0] as string));
+      for (const id of activeIds.slice(1)) database.run('UPDATE projects SET is_active = 0 WHERE id = ?', [id]);
+      database.run('CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_single_active ON projects(is_active) WHERE is_active = 1');
+    },
+  },
+  {
+    version: 3,
+    apply: (database) => {
+      database.run(`CREATE TABLE IF NOT EXISTS agent_installations (agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE, executable_path TEXT, version TEXT, detected_at TEXT NOT NULL, supported INTEGER NOT NULL DEFAULT 0);`);
+      database.run(`CREATE TABLE IF NOT EXISTS agent_processes (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, pid INTEGER, endpoint TEXT, status TEXT NOT NULL, started_at TEXT, stopped_at TEXT, last_error TEXT);`);
+      database.run(`CREATE TABLE IF NOT EXISTS opencode_sessions (id TEXT PRIMARY KEY, open_code_session_id TEXT NOT NULL UNIQUE, agent_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, directory TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, last_output TEXT NOT NULL DEFAULT '');`);
+      database.run('CREATE INDEX IF NOT EXISTS idx_opencode_sessions_project_status ON opencode_sessions(project_id, status)');
+      database.run('CREATE INDEX IF NOT EXISTS idx_opencode_sessions_task ON opencode_sessions(task_id)');
+    },
+  },
+  {
+    version: 4,
+    apply: (database) => {
+      const taskColumns = database.exec('PRAGMA table_info(tasks)').flatMap((result) => result.values.map((column) => String(column[1])));
+      const additions: Array<[string, string]> = [
+        ['session_id', 'TEXT'], ['dependencies', "TEXT NOT NULL DEFAULT '[]'"], ['priority', 'INTEGER NOT NULL DEFAULT 0'],
+        ['execution_mode', "TEXT NOT NULL DEFAULT 'sequential'"], ['started_at', 'TEXT'], ['completed_at', 'TEXT'],
+        ['error', 'TEXT'], ['result_summary', 'TEXT'], ['workspace_ref', 'TEXT'], ['idempotency_key', 'TEXT'],
+      ];
+      for (const [name, definition] of additions) if (!taskColumns.includes(name)) database.run(`ALTER TABLE tasks ADD COLUMN ${name} ${definition}`);
+      database.run(`
+        CREATE TABLE IF NOT EXISTS agent_capabilities (agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, capability TEXT NOT NULL, supported INTEGER NOT NULL DEFAULT 1, details TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(agent_id, capability));
+        CREATE TABLE IF NOT EXISTS task_dependencies (task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, depends_on_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, created_at TEXT NOT NULL, PRIMARY KEY(task_id, depends_on_task_id), CHECK(task_id <> depends_on_task_id));
+        CREATE TABLE IF NOT EXISTS task_assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, session_id TEXT, status TEXT NOT NULL, assigned_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS collaboration_messages (id TEXT PRIMARY KEY, source_agent_id TEXT, destination_agent_id TEXT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, timestamp TEXT NOT NULL, type TEXT NOT NULL, summary TEXT NOT NULL, artifact_references TEXT NOT NULL DEFAULT '[]', correlation_id TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS workspace_associations (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, workspace_ref TEXT NOT NULL, strategy TEXT NOT NULL, created_at TEXT NOT NULL, released_at TEXT);
+        CREATE TABLE IF NOT EXISTS change_records (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, agent_id TEXT, path TEXT NOT NULL, change_type TEXT NOT NULL, source TEXT NOT NULL, detected_at TEXT NOT NULL, summary TEXT);
+        CREATE TABLE IF NOT EXISTS conflict_records (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, path TEXT, kind TEXT NOT NULL, summary TEXT NOT NULL, created_at TEXT NOT NULL, resolved_at TEXT);
+        CREATE INDEX IF NOT EXISTS idx_tasks_queue ON tasks(status, priority DESC, created_at ASC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idempotency_key ON tasks(idempotency_key) WHERE idempotency_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_task_dependencies_dep ON task_dependencies(depends_on_task_id);
+        CREATE INDEX IF NOT EXISTS idx_assignments_task_status ON task_assignments(task_id, status);
+        CREATE INDEX IF NOT EXISTS idx_collaboration_project_time ON collaboration_messages(project_id, timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_changes_project_time ON change_records(project_id, detected_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_conflicts_project_status ON conflict_records(project_id, resolved_at, created_at DESC);
+      `);
+    },
+  },
+];
+
+type SqlValue = string | number | null | Uint8Array;
+
+export class SqliteStore {
+  private db!: Database;
+  private SQL!: SqlJsStatic;
+  private pendingSave: Promise<void> = Promise.resolve();
+  private constructor(private readonly filePath: string) {}
+
+  static async open(filePath: string): Promise<SqliteStore> {
+    const store = new SqliteStore(filePath);
+    store.SQL = await initSqlJs();
+    await mkdir(path.dirname(filePath), { recursive: true });
+    try {
+      store.db = new store.SQL.Database(new Uint8Array(await readFile(filePath)));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Database file is unreadable or corrupt', { cause: error });
+      store.db = new store.SQL.Database();
+    }
+    store.db.run('PRAGMA foreign_keys = ON');
+    store.db.run('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
+    const applied = store.db.exec('SELECT MAX(version) FROM schema_migrations')[0]?.values[0]?.[0];
+    let currentVersion = typeof applied === 'number' ? applied : 0;
+    for (const migration of migrations) {
+      if (migration.version <= currentVersion) continue;
+      store.db.run('BEGIN');
+      try {
+        migration.apply(store.db);
+        store.db.run('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)', [migration.version, new Date().toISOString()]);
+        store.db.run('COMMIT');
+        currentVersion = migration.version;
+      } catch (error) {
+        store.db.run('ROLLBACK');
+        store.db.close();
+        throw error;
+      }
+    }
+    await store.save();
+    return store;
+  }
+
+  all<T>(sql: string, params: unknown[] = []): T[] {
+    const statement = this.db.prepare(sql);
+    try {
+      statement.bind(params as SqlValue[]);
+      const rows: T[] = [];
+      while (statement.step()) rows.push(statement.getAsObject() as T);
+      return rows;
+    } finally { statement.free(); }
+  }
+
+  async run(sql: string, params: unknown[] = []): Promise<number> {
+    this.db.run(sql, params as SqlValue[]);
+    const changes = this.db.getRowsModified();
+    this.scheduleSave();
+    await this.flush();
+    return changes;
+  }
+
+  async transaction<T>(operation: (database: Database) => T): Promise<T> {
+    this.db.run('BEGIN IMMEDIATE');
+    try {
+      const result = operation(this.db);
+      this.db.run('COMMIT');
+      this.scheduleSave();
+      await this.flush();
+      return result;
+    } catch (error) {
+      try { this.db.run('ROLLBACK'); } catch { /* The transaction already committed. */ }
+      throw error;
+    }
+  }
+
+  async flush(): Promise<void> { await this.pendingSave; }
+
+  private scheduleSave(): void {
+    this.pendingSave = this.pendingSave.then(() => this.save(), () => this.save());
+  }
+
+  async save(): Promise<void> {
+    const temporaryPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporaryPath, Buffer.from(this.db.export()));
+      await rename(temporaryPath, this.filePath);
+    } catch (error) {
+      await unlink(temporaryPath).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.flush();
+    await this.save();
+    this.db.close();
+  }
+}

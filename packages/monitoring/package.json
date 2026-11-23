@@ -1,0 +1,1 @@
+{"name":"@dualforge/monitoring","version":"0.1.0","private":true,"type":"module","exports":"./src/index.ts","dependencies":{"@dualforge/shared":"*","chokidar":"^4.0.3"}}

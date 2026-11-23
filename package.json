@@ -1,0 +1,24 @@
+{
+  "name": "dualforge",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": ["apps/web", "apps/desktop", "packages/*", "backend"],
+  "scripts": {
+    "dev": "concurrently -k -n backend,web -c blue,green \"npm:dev:backend\" \"npm:dev:web\"",
+    "dev:backend": "npm --workspace @dualforge/backend run dev",
+    "dev:web": "npm --workspace @dualforge/web run dev",
+    "build": "npm run typecheck && npm --workspace @dualforge/web run build",
+    "build:desktop": "npm run build && npm --workspace @dualforge/desktop run tauri build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "test:integration": "set DUALFORGE_API_TEST=1&& vitest run tests/api.integration.test.ts",
+    "tauri": "npm --workspace @dualforge/desktop run tauri",
+    "install:desktop": "npm --workspace @dualforge/desktop run tauri:info"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.30",
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

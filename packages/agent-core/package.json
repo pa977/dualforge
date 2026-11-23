@@ -1,0 +1,1 @@
+{"name":"@dualforge/agent-core","version":"0.1.0","private":true,"type":"module","exports":{".":"./src/index.ts","./adapters/opencode":"./src/adapters/opencode/index.ts"},"dependencies":{"@dualforge/shared":"*"}}
