@@ -91,6 +91,31 @@ const migrations: Migration[] = [
       if (!columns.includes('identity')) database.run('ALTER TABLE agent_processes ADD COLUMN identity TEXT');
     },
   },
+  {
+    version: 8,
+    apply: (database) => database.run(`
+      CREATE TABLE IF NOT EXISTS supervisor_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, objective TEXT NOT NULL, mode TEXT NOT NULL, state TEXT NOT NULL, plan TEXT NOT NULL DEFAULT '[]', plan_source TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT);
+      CREATE TABLE IF NOT EXISTS supervisor_run_tasks (run_id TEXT NOT NULL REFERENCES supervisor_runs(id) ON DELETE CASCADE, plan_index INTEGER NOT NULL, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, review_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, PRIMARY KEY(run_id,plan_index));
+      CREATE TABLE IF NOT EXISTS supervisor_decisions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES supervisor_runs(id) ON DELETE CASCADE, action TEXT NOT NULL, accepted INTEGER NOT NULL, summary TEXT NOT NULL, timestamp TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_supervisor_runs_project ON supervisor_runs(project_id,created_at DESC);
+    `),
+  },
+  {
+    version: 9,
+    apply: (database) => {
+      const columns = database.exec('PRAGMA table_info(supervisor_runs)').flatMap((result) => result.values.map((column) => String(column[1])));
+      for (const [name, definition] of [
+        ['report', 'TEXT'], ['counters', "TEXT NOT NULL DEFAULT '{}'"], ['checkpoint', "TEXT NOT NULL DEFAULT '{}'"],
+        ['emergency_stop', 'INTEGER NOT NULL DEFAULT 0'],
+      ] as Array<[string, string]>) if (!columns.includes(name)) database.run(`ALTER TABLE supervisor_runs ADD COLUMN ${name} ${definition}`);
+      database.run(`
+        CREATE TABLE IF NOT EXISTS supervisor_test_results (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES supervisor_runs(id) ON DELETE CASCADE, task_id TEXT, project_id TEXT NOT NULL, command TEXT NOT NULL, passed INTEGER NOT NULL, skipped INTEGER NOT NULL DEFAULT 0, exit_code INTEGER, output TEXT NOT NULL DEFAULT '', duration_ms INTEGER NOT NULL DEFAULT 0, timestamp TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS supervisor_reviews (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES supervisor_runs(id) ON DELETE CASCADE, task_id TEXT NOT NULL, reviewer_agent_id TEXT NOT NULL, verdict TEXT NOT NULL, findings TEXT NOT NULL DEFAULT '[]', timestamp TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_supervisor_tests_run ON supervisor_test_results(run_id,timestamp);
+        CREATE INDEX IF NOT EXISTS idx_supervisor_reviews_run ON supervisor_reviews(run_id,timestamp);
+      `);
+    },
+  },
 ];
 
 type SqlValue = string | number | null | Uint8Array;

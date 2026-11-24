@@ -1,0 +1,162 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { DevelopmentTask } from '@dualforge/shared';
+import { OllamaSupervisor, SupervisorContextEngine, type PlannedTask } from '@dualforge/supervisor';
+import { SqliteStore } from '../backend/src/database/store.js';
+import { EventBus } from '../backend/src/events/event-bus.js';
+import { TaskCoordinator } from '../backend/src/services/task-coordinator.js';
+import { GitWorktreeManager } from '../backend/src/services/git-worktree-manager.js';
+import { isValidRunTransition, SupervisorEngine, type RunState } from '../backend/src/services/supervisor-engine.js';
+
+describe('Supervisor engine deterministic orchestration', () => {
+  let root: string;
+  let store: SqliteStore;
+  let bus: EventBus;
+  let engine: SupervisorEngine;
+  let project: { id: string; name: string; directory: string };
+  let created: DevelopmentTask[];
+  const plan: PlannedTask[] = [
+    { title: 'Build calculator module', description: 'Create a Python calculator module.', agentId: 'opencode', dependencies: [], acceptanceCriteria: 'Calculator exports add and subtract.', reviewRequired: true },
+    { title: 'Add tests and README', description: 'Add automated tests and documentation.', agentId: 'opencode', dependencies: [0], acceptanceCriteria: 'Tests pass and README exists.', reviewRequired: true },
+  ];
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), 'dualforge-supervisor-engine-'));
+    project = { id: randomUUID(), name: 'Calculator', directory: path.join(root, 'project') };
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(project.directory, { recursive: true });
+    await writeFile(path.join(project.directory, 'test_calculator.py'), 'def test_smoke():\n    assert 1 + 1 == 2\n');
+    store = await SqliteStore.open(path.join(root, 'data.sqlite'));
+    await store.run('INSERT INTO projects (id,name,directory,created_at,last_opened_at,is_active) VALUES (?,?,?,?,?,1)', [project.id, project.name, project.directory, new Date().toISOString(), null]);
+    await store.run("INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES ('opencode','OpenCode','cli','detected','connected','supported','opencode','[\"task-submission\"]',1,?)", [new Date().toISOString()]);
+    bus = new EventBus(() => undefined, () => undefined);
+    created = [];
+    const fakeTasks = {
+      concurrencyLimit: 2,
+      createAssignedTask: async (input: { projectId: string; title: string; description: string; agentId: string; dependencies?: string[]; executionMode?: string; idempotencyKey?: string }) => {
+        const id = randomUUID();
+        const now = new Date().toISOString();
+        await store.run('INSERT INTO tasks (id,project_id,title,description,status,assigned_agent_id,dependencies,execution_mode,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)', [id, input.projectId, input.title, input.description, 'queued', input.agentId, JSON.stringify(input.dependencies ?? []), input.executionMode ?? 'parallel', input.idempotencyKey ?? null, now, now]);
+        const task: DevelopmentTask = { id, projectId: input.projectId, title: input.title, description: input.description, status: 'queued', assignedAgentId: input.agentId, dependencies: input.dependencies ?? [], executionMode: 'parallel', createdAt: now, updatedAt: now };
+        created.push(task); return task;
+      },
+      getTask: (id: string) => created.find((task) => task.id === id),
+      listTasks: (projectId?: string) => created.filter((task) => !projectId || task.projectId === projectId),
+      cancelTask: async (id: string) => { const task = created.find((item) => item.id === id); if (task) task.status = 'cancelled'; },
+      recordConflict: async () => undefined,
+      recordChange: async () => undefined,
+    } as unknown as TaskCoordinator;
+    const worktrees = { reviewArtifact: async () => ({ files: [] as string[], diff: '' }), integrate: async () => ({ files: [] as string[], targetBranch: 'main' }), canIsolate: async () => false } as unknown as GitWorktreeManager;
+    const supervisor = {
+      createPlan: async () => ({ tasks: plan, source: 'gemma' as const }),
+      decide: async (_context: unknown, _allowed: unknown, fallback: { action: string }) => ({ decision: fallback, source: 'fallback' as const, invalidAttempts: 0 }),
+    } as unknown as OllamaSupervisor;
+    engine = new SupervisorEngine({ store, bus, tasks: fakeTasks, worktrees, supervisor, contextEngine: new SupervisorContextEngine(), limits: { testTimeoutMs: 30000, runTimeoutMs: 600000 } });
+  });
+
+  afterEach(async () => { engine.close(); await store.close(); await rm(root, { recursive: true, force: true }); });
+
+  it('enforces valid run state transitions', () => {
+    expect(isValidRunTransition('PLANNING', 'AWAITING_APPROVAL')).toBe(true);
+    expect(isValidRunTransition('COMPLETED', 'EXECUTING')).toBe(false);
+    expect(isValidRunTransition('INTEGRATING', 'REVIEWING')).toBe(true);
+    expect(isValidRunTransition('FAILED', 'FAILED')).toBe(false);
+  });
+
+  it('generates a plan, waits for approval, and dispatches dependency-aware tasks', async () => {
+    const run = await engine.createRun({ objective: 'Build a Python calculator', mode: 'manual' }, project) as { id: string; state: RunState; plan: PlannedTask[] };
+    expect(run.state).toBe('AWAITING_APPROVAL');
+    expect(run.plan).toHaveLength(2);
+    const approved = await engine.approveRun(run.id) as { state: RunState };
+    expect(approved.state).toBe('EXECUTING');
+    expect(created).toHaveLength(2);
+    expect(created[1]?.dependencies).toEqual([created[0]!.id]);
+    const decisions = store.all<{ action: string }>('SELECT action FROM supervisor_decisions WHERE run_id=? ORDER BY timestamp', [run.id]);
+    expect(decisions.map((row) => row.action)).toContain('CREATE_PLAN');
+    expect(decisions.filter((row) => row.action === 'ASSIGN_TASK')).toHaveLength(2);
+  });
+
+  it('runs real local tests, integrates without a worktree, and reports truthfully', async () => {
+    const run = await engine.createRun({ objective: 'Build a Python calculator', mode: 'autonomous', autonomousApproved: true }, project) as { id: string };
+    await engine.approveRun(run.id).catch(() => undefined);
+    for (const task of created) { task.status = 'completed'; await bus.emit('TASK_COMPLETED', { taskId: task.id, projectId: project.id } as never); }
+    await engine.idle();
+    const detail = engine.getRunDetail(run.id);
+    expect(detail.state).toBe('COMPLETED');
+    const tests = store.all<{ passed: number; command: string }>('SELECT passed,command FROM supervisor_test_results WHERE run_id=?', [run.id]);
+    expect(tests.length).toBeGreaterThan(0);
+    expect(tests[0]?.command).toContain('pytest');
+    expect(tests.some((test) => test.passed === 1)).toBe(true);
+    const report = detail.report as { status: string; tests: string; integration: string };
+    expect(report.status).toBe('COMPLETED');
+    expect(report.tests).toBe('PASSED');
+    expect(report.integration).toContain('No isolated worktree');
+  }, 30000);
+
+  it('enforces approval modes, pause/resume, and emergency stop', async () => {
+    const run = await engine.createRun({ objective: 'Build a Python calculator', mode: 'semi-autonomous' }, project) as { id: string; state: RunState };
+    expect(run.state).toBe('AWAITING_APPROVAL');
+    await engine.pauseRun(run.id);
+    expect((engine.getRun(run.id)?.state)).toBe('PAUSED');
+    await engine.resumeRun(run.id);
+    expect(engine.getRun(run.id)?.state).toBe('EXECUTING');
+    await engine.emergencyStop();
+    expect(engine.isEmergencyStopped).toBe(true);
+    expect(engine.getRun(run.id)?.state).toBe('BLOCKED');
+    await expect(engine.createRun({ objective: 'Another', mode: 'autonomous', autonomousApproved: true }, project)).rejects.toThrow(/emergency/i);
+    engine.clearEmergencyStop();
+    expect(engine.isEmergencyStopped).toBe(false);
+  });
+
+  it('persists state and marks uncertain active runs for manual review after restart', async () => {
+    const run = await engine.createRun({ objective: 'Build a Python calculator', mode: 'autonomous', autonomousApproved: true }, project) as { id: string };
+    expect(await engine.recoverRuns()).toBe(1);
+    expect(engine.getRun(run.id)?.state).toBe('PAUSED');
+    const recovered = await new SupervisorEngine({ store, bus, tasks: engine['options'].tasks, worktrees: engine['options'].worktrees, supervisor: engine['options'].supervisor, contextEngine: new SupervisorContextEngine() }).recoverRuns();
+    expect(recovered).toBe(0);
+    expect(store.all('SELECT id FROM supervisor_runs WHERE id=?', [run.id])).toHaveLength(1);
+  });
+
+  it('automatically requests cross-agent review and creates a bounded correction task', async () => {
+    await store.run("INSERT OR REPLACE INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES ('codex','Codex','cli','detected','connected','supported','codex','[\"task-submission\"]',1,?)", [new Date().toISOString()]);
+    const run = await engine.createRun({ objective: 'Build a Python calculator', mode: 'semi-autonomous' }, project) as { id: string; state: RunState };
+    expect(run.state).toBe('AWAITING_APPROVAL');
+    await engine.approveRun(run.id);
+    const implementation = created.find((task) => !task.title.startsWith('Review:'))!;
+    implementation.status = 'completed';
+    await bus.emit('TASK_COMPLETED', { taskId: implementation.id, projectId: project.id } as never);
+    await engine.idle();
+    const reviews = created.filter((task) => task.title.startsWith('Review:'));
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]?.assignedAgentId).toBe('codex');
+    expect(engine.getRun(run.id)?.state).toBe('REVIEWING');
+
+    await store.run('INSERT INTO events (id,type,payload,timestamp) VALUES (?,?,?,?)', [randomUUID(), 'AGENT_OUTPUT', JSON.stringify({ taskId: reviews[0]!.id, output: 'CHANGES_REQUIRED\n- Division by zero is not handled.' }), new Date().toISOString()]);
+    reviews[0]!.status = 'completed';
+    await bus.emit('TASK_COMPLETED', { taskId: reviews[0]!.id, projectId: project.id } as never);
+    await engine.idle();
+    const corrections = created.filter((task) => task.title.startsWith('Correction:'));
+    expect(corrections).toHaveLength(1);
+    expect(corrections[0]?.assignedAgentId).toBe('opencode');
+    const decisions = store.all<{ action: string }>('SELECT action FROM supervisor_decisions WHERE run_id=?', [run.id]).map((row) => row.action);
+    expect(decisions).toContain('REQUEST_REVIEW');
+    expect(decisions).toContain('REQUEST_CORRECTION');
+    expect(JSON.parse(String(engine.getRun(run.id)?.counters)).corrections).toBe(1);
+    const reviewRows = store.all<{ verdict: string }>('SELECT verdict FROM supervisor_reviews WHERE run_id=?', [run.id]);
+    expect(reviewRows[0]?.verdict).toBe('CHANGES_REQUIRED');
+  }, 30000);
+
+  it('bounds correction and retry counters', async () => {
+    const run = await engine.createRun({ objective: 'Build a Python calculator', mode: 'autonomous', autonomousApproved: true }, project) as { id: string };
+    const task = created[0]!;
+    for (let index = 0; index < 5; index += 1) await bus.emit('TASK_FAILED', { taskId: task.id, projectId: project.id, error: 'worker timed out' } as never);
+    await engine.idle();
+    const counters = JSON.parse(String(engine.getRun(run.id)?.counters)) as Record<string, number>;
+    expect((counters.retries ?? 0) + (counters.corrections ?? 0)).toBeGreaterThan(0);
+    expect(counters.retries ?? 0).toBeLessThanOrEqual(3);
+    expect(store.all('SELECT id FROM supervisor_decisions WHERE run_id=? AND action IN (\'RETRY_TASK\',\'REASSIGN_TASK\',\'FAIL_RUN\',\'PAUSE_RUN\')', [run.id]).length).toBeGreaterThan(0);
+  });
+});

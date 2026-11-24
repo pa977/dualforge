@@ -21,7 +21,18 @@ async function getApiToken(): Promise<string> {
   return bootstrapPromise;
 }
 type GitState = { branch: string; changes: string[] };
-type Section = 'dashboard' | 'projects' | 'agents' | 'coordination' | 'activity' | 'settings';
+type Section = 'dashboard' | 'projects' | 'agents' | 'coordination' | 'supervisor' | 'activity' | 'settings';
+type SupervisorMode = 'manual' | 'semi-autonomous' | 'autonomous';
+type SupervisorPlanTask = { title: string; description: string; agentId: string; dependencies: number[]; acceptanceCriteria: string; reviewRequired: boolean };
+type SupervisorRun = {
+  id: string; project_id: string; objective: string; mode: SupervisorMode; state: string;
+  plan: SupervisorPlanTask[]; plan_source: string | null; error: string | null;
+  report: Record<string, unknown> | null; counters: Record<string, number>; checkpoint: Record<string, unknown>;
+  emergencyStopped: boolean; created_at: string; updated_at: string; completed_at: string | null;
+  tasks?: Array<Record<string, unknown>>; decisions?: Array<Record<string, unknown>>;
+  reviews?: Array<Record<string, unknown>>; tests?: Array<Record<string, unknown>>;
+};
+type SupervisorStatus = { emergencyStopped: boolean; limits: Record<string, number> };
 type CoordinationOverview = { agents: AgentDescriptor[]; tasks: DevelopmentTask[]; changes: Array<Record<string, unknown>>; conflicts: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>>; maxConcurrency: number };
 type TaskOutputEvent = { id: string; type: string; payload: Record<string, unknown>; timestamp: string };
 type FreebuffUIStatus = { detectionState: string; executablePath: string | null; version: string | null; connectionStatus: string; supportLevel: string; activeProject: Project | null; supportedActions: string[]; unsupportedOperations: string[]; explanation: string };
@@ -97,9 +108,16 @@ export function App() {
   const [taskOutput, setTaskOutput] = useState<TaskOutputEvent[]>([]);
   const [workspaceInspection, setWorkspaceInspection] = useState<{ taskId: string; files: string[]; diff: string } | null>(null);
   const [supervisorObservation, setSupervisorObservation] = useState<{ summary: string; recommendation: string; findings: string[] } | null>(null);
+  const [runs, setRuns] = useState<SupervisorRun[]>([]);
+  const [selectedRunId, setSelectedRunId] = useState('');
+  const [runDetail, setRunDetail] = useState<SupervisorRun | null>(null);
+  const [supervisorStatus, setSupervisorStatus] = useState<SupervisorStatus | null>(null);
+  const [objective, setObjective] = useState('');
+  const [runMode, setRunMode] = useState<SupervisorMode>('semi-autonomous');
+  const [autonomousApproved, setAutonomousApproved] = useState(false);
 
   const activeProject = useMemo(() => projects.find((project) => project.isActive), [projects]);
-  useEffect(() => { setDiff(''); setOpenCodeHistory([]); setSupervisorObservation(null); setTaskOutput([]); setTaskOutputId(''); setCoordinationDependencies([]); }, [activeProject?.id]);
+  useEffect(() => { setDiff(''); setOpenCodeHistory([]); setSupervisorObservation(null); setTaskOutput([]); setTaskOutputId(''); setCoordinationDependencies([]); setSelectedRunId(''); setRunDetail(null); }, [activeProject?.id]);
   const activeTasks = useMemo(() => tasks.filter((task) => task.project_id === activeProject?.id), [tasks, activeProject]);
   const coordinatedTasks = useMemo(() => coordination.tasks.filter((task) => task.projectId === activeProject?.id), [coordination.tasks, activeProject]);
   const assignableAgents = useMemo(() => agents.filter((agent) => agent.supportLevel === 'supported' && agent.available && agent.capabilities.includes('task-submission')), [agents]);
@@ -110,18 +128,20 @@ export function App() {
     const first = initialLoad.current;
     if (first) setLoading(true);
     try {
-      const [projectRows, agentRows, eventRows, healthRow, settingsRow, taskRows, openCodeRow, freebuffRow] = await Promise.all([
+      const [projectRows, agentRows, eventRows, healthRow, settingsRow, taskRows, openCodeRow, freebuffRow, statusRow] = await Promise.all([
         api<Project[]>('/projects'), api<AgentDescriptor[]>('/agents'), api<AppEvent[]>('/events?limit=80'),
         api<SupervisorHealth>('/supervisor/health'), api<SupervisorSettings>('/supervisor/settings'), api<Array<{ id: string; project_id: string; title: string; status: string; assigned_agent_id?: string | null }>>('/tasks'),
-        api<OpenCodeStatus>('/opencode/status'), api<FreebuffUIStatus>('/freebuff/status'),
+        api<OpenCodeStatus>('/opencode/status'), api<FreebuffUIStatus>('/freebuff/status'), api<SupervisorStatus>('/supervisor/status'),
       ]);
       if (sequence !== loadSequence.current) return;
       const activeId = projectRows.find((project) => project.isActive)?.id;
       const coordinationRow = await api<CoordinationOverview>(activeId ? `/coordination/overview?projectId=${encodeURIComponent(activeId)}` : '/coordination/overview');
       if (sequence !== loadSequence.current) return;
+      const runRows = activeId ? await api<SupervisorRun[]>('/supervisor/runs').catch(() => [] as SupervisorRun[]) : [];
+      if (sequence !== loadSequence.current) return;
       setProjects(projectRows); setAgents(agentRows); setEvents(eventRows); setHealth(healthRow); setSettings(settingsRow);
       if (!settingsDirty.current) setSettingsDraft(settingsRow);
-      setTasks(taskRows); setOpenCode(openCodeRow); setCoordination(coordinationRow); setFreebuff(freebuffRow); setBackendOnline(true); setError('');
+      setTasks(taskRows); setOpenCode(openCodeRow); setCoordination(coordinationRow); setFreebuff(freebuffRow); setSupervisorStatus(statusRow); setRuns(runRows); setBackendOnline(true); setError('');
       setCoordinationAgentId((current) => current || (coordinationRow.agents.some((agent) => agent.id === 'opencode' && agent.supportLevel === 'supported' && agent.available) ? 'opencode' : ''));
       if (activeId) {
         const gitState = await api<GitState>('/git/status').catch(() => null); setGit(gitState);
@@ -371,9 +391,38 @@ export function App() {
     });
   }
 
+  async function startSupervisorRun(event: React.FormEvent) {
+    event.preventDefault();
+    if (!activeProject || !objective.trim()) return;
+    await runAction('supervisor-run-start', async () => {
+      const run = await api<SupervisorRun>('/supervisor/runs', { method: 'POST', body: JSON.stringify({ objective: objective.trim(), mode: runMode, autonomousApproved }) });
+      setObjective(''); setSelectedRunId(run.id); setRunDetail(run);
+      setNotice(`Supervisor run ${run.id.slice(0, 8)} created · ${run.state}`); await load();
+    });
+  }
+
+  async function actOnRun(runId: string, action: 'approve' | 'pause' | 'resume' | 'cancel') {
+    await runAction(`run-${action}-${runId}`, async () => {
+      const detail = await api<SupervisorRun>(`/supervisor/runs/${encodeURIComponent(runId)}/${action}`, { method: 'POST' });
+      setRunDetail(detail); setNotice(`Run ${runId.slice(0, 8)} is now ${detail.state}`); await load();
+    });
+  }
+
+  async function openRun(runId: string) {
+    await runAction(`run-open-${runId}`, async () => { setSelectedRunId(runId); setRunDetail(await api<SupervisorRun>(`/supervisor/runs/${encodeURIComponent(runId)}`)); });
+  }
+
+  async function changeEmergencyStop(stop: boolean) {
+    await runAction(stop ? 'emergency-stop' : 'emergency-clear', async () => {
+      const result = await api<{ stopped: boolean; runs?: number }>(`/supervisor/emergency-stop${stop ? '' : '/clear'}`, { method: 'POST' });
+      setNotice(stop ? `Emergency stop engaged for ${result.runs ?? 0} run(s)` : 'Emergency stop cleared'); await load();
+    });
+  }
+
   const navItems: Array<{ id: Section; label: string; icon: typeof LayoutDashboard }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard }, { id: 'projects', label: 'Projects', icon: FolderGit2 },
     { id: 'agents', label: 'Agents', icon: Bot }, { id: 'coordination', label: 'Multi-Agent', icon: Boxes },
+    { id: 'supervisor', label: 'Supervisor', icon: Sparkles },
     { id: 'activity', label: 'Activity', icon: Activity }, { id: 'settings', label: 'Settings', icon: Settings2 },
   ];
   const pageTitle = navItems.find((item) => item.id === section)?.label ?? 'Dashboard';
@@ -399,7 +448,7 @@ export function App() {
     <main id="main-content" className="main-area">
       <header className="topbar"><div className="breadcrumbs"><span>Workspace</span><span className="crumb-divider">/</span><strong>{pageTitle}</strong></div><div className="topbar-actions"><div className="connection-label"><span className={`status-dot ${backendOnline ? 'online' : ''}`} />{backendOnline ? 'All systems local' : 'Backend disconnected'}</div><button className="icon-button" onClick={() => void load()} aria-label="Refresh workspace" title="Refresh"><RefreshCw size={16} /></button><button className="avatar-button" onClick={() => setSection('settings')} aria-label="Open settings">DF</button></div></header>
       <div className="content-wrap">
-        <div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line" />DUALFORGE / LOCAL ORCHESTRATION</div><h1>{section === 'dashboard' ? 'Workspace overview' : pageTitle}</h1><p>{section === 'dashboard' ? 'Monitor your project, integrations, and local supervisor.' : section === 'projects' ? 'Manage local project entries without touching project files.' : section === 'agents' ? 'Inspect integration readiness and adapter capabilities.' : section === 'coordination' ? 'Assign work through deterministic scheduling and shared workspace checks.' : section === 'activity' ? 'A timestamped stream of local workspace events.' : 'Configure the local Supervisor connection.'}</p></div><button className="button button-secondary" onClick={() => void load()}><RefreshCw size={15} />Refresh data</button></div>
+        <div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line" />DUALFORGE / LOCAL ORCHESTRATION</div><h1>{section === 'dashboard' ? 'Workspace overview' : pageTitle}</h1><p>{section === 'dashboard' ? 'Monitor your project, integrations, and local supervisor.' : section === 'projects' ? 'Manage local project entries without touching project files.' : section === 'agents' ? 'Inspect integration readiness and adapter capabilities.' : section === 'coordination' ? 'Assign work through deterministic scheduling and shared workspace checks.' : section === 'supervisor' ? 'Autonomous planning, delegation, review, correction and verification.' : section === 'activity' ? 'A timestamped stream of local workspace events.' : 'Configure the local Supervisor connection.'}</p></div><button className="button button-secondary" onClick={() => void load()}><RefreshCw size={15} />Refresh data</button></div>
 
         {error && <div className="feedback error-feedback" role="alert"><WifiOff size={16} /><div><strong>Could not complete the request</strong><span>{error}</span></div><button className="icon-button" onClick={() => setError('')} aria-label="Dismiss error"><X size={15} /></button></div>}
         {notice && <div className="feedback success-feedback" role="status"><Check size={16} /><span>{notice}</span><button className="icon-button" onClick={() => setNotice('')} aria-label="Dismiss message"><X size={15} /></button></div>}
@@ -469,6 +518,31 @@ export function App() {
             <section className="panel"><PanelHeader icon={<Activity size={16} />} title="Live agent activity" action={<span className="live-label"><span className={streamOnline ? 'status-dot online' : 'status-dot'} />{streamOnline ? 'LIVE' : 'DISCONNECTED'}</span>} />{events.length ? <div className="activity-list">{events.slice(0, 8).map((event) => <ActivityRow key={event.id} event={event} />)}</div> : <div className="empty-activity">Agent and project events appear here.</div>}</section>
             <section className="panel supervisor-observation"><PanelHeader icon={<Sparkles size={16} />} title="Supervisor observation" action={<button className="button button-secondary" onClick={() => void requestSupervisorObservation()} disabled={busy === 'supervisor-observation'}>{busy === 'supervisor-observation' ? 'Asking Gemma' : 'Summarize progress'}</button>} />{supervisorObservation ? <div className="supervisor-observation-copy"><strong>{supervisorObservation.summary}</strong><p>{supervisorObservation.recommendation}</p>{supervisorObservation.findings.map((finding, index) => <span key={index}>• {finding}</span>)}</div> : <div className="empty-activity">Gemma 3 1B can produce a structured summary when Ollama is available. It cannot start tasks or execute commands.</div>}</section>
           </div>
+        </div>}
+
+        {section === 'supervisor' && <div className="supervisor-layout">
+          <section className="panel supervisor-request"><PanelHeader icon={<Sparkles size={16} />} title="Autonomous run" action={<span className={`connection-badge ${health?.modelAvailable ? 'good' : 'muted'}`}><span className="status-dot" />{supervisorStatus?.emergencyStopped ? 'EMERGENCY STOP' : health?.modelAvailable ? 'GEMMA READY' : 'GEMMA OFFLINE'}</span>} />
+            {!activeProject ? <div className="empty-activity">Select a project before starting an autonomous run.</div> : <form className="supervisor-form" onSubmit={(event) => void startSupervisorRun(event)}>
+              <label htmlFor="supervisor-objective">High-level request</label>
+              <textarea id="supervisor-objective" value={objective} onChange={(event) => setObjective(event.target.value)} rows={4} maxLength={10000} required placeholder="Describe the feature or change you want implemented." />
+              <div className="supervisor-form-row"><div><label htmlFor="supervisor-mode">Autonomy mode</label><select id="supervisor-mode" value={runMode} onChange={(event) => setRunMode(event.target.value as SupervisorMode)}><option value="semi-autonomous">Semi-autonomous (recommended)</option><option value="manual">Manual (approve every step)</option><option value="autonomous">Autonomous</option></select></div><div className="form-hint">Project: <code>{activeProject.name}</code><br />Model: {settings.model} · concurrency: {supervisorStatus?.limits.maxConcurrency ?? 2}</div></div>
+              {runMode === 'autonomous' && <label className="checkbox-row"><input type="checkbox" checked={autonomousApproved} onChange={(event) => setAutonomousApproved(event.target.checked)} /><span>I explicitly authorize unattended planning, delegation and integration inside this project only.</span></label>}
+              <button className="button button-primary" type="submit" disabled={!objective.trim() || (runMode === 'autonomous' && !autonomousApproved) || supervisorStatus?.emergencyStopped || busy === 'supervisor-run-start'}>{busy === 'supervisor-run-start' ? 'Planning' : 'Start supervisor run'}</button>
+            </form>}
+            <div className="supervisor-controls"><button className="button button-secondary" onClick={() => void changeEmergencyStop(true)} disabled={supervisorStatus?.emergencyStopped || busy === 'emergency-stop'}>Emergency stop</button><button className="button button-secondary" onClick={() => void changeEmergencyStop(false)} disabled={!supervisorStatus?.emergencyStopped || busy === 'emergency-clear'}>Clear stop</button>{supervisorStatus && <span className="form-hint">Limits: {supervisorStatus.limits.maxCorrections} corrections · {supervisorStatus.limits.maxReassignments} reassignments · {supervisorStatus.limits.maxRetries} retries · {Math.round((supervisorStatus.limits.runTimeoutMs ?? 1800000) / 60000)} min timeout</span>}</div>
+          </section>
+          <section className="panel supervisor-history"><PanelHeader icon={<Clock3 size={16} />} title="Run history" action={<span className="count-label">{runs.length} runs</span>} />{runs.length === 0 ? <div className="empty-activity">Runs will appear after a request is submitted.</div> : <div className="supervisor-run-list">{runs.map((run) => <button className={`supervisor-run-row ${selectedRunId === run.id ? 'selected' : ''}`} key={run.id} onClick={() => void openRun(run.id)}><span className={`state-tag ${run.state.toLowerCase()}`}>{run.state.replaceAll('_', ' ')}</span><span className="supervisor-run-copy"><strong>{run.objective.slice(0, 90)}</strong><small>{run.mode} · {run.plan_source ?? 'no plan'} · {formatTime(run.created_at)}</small></span></button>)}</div>}</section>
+          {runDetail && <section className="panel supervisor-detail"><PanelHeader icon={<Activity size={16} />} title={`Run ${runDetail.id.slice(0, 8)}`} action={<span className={`state-tag ${runDetail.state.toLowerCase()}`}>{runDetail.state.replaceAll('_', ' ')}</span>} />
+            <div className="supervisor-detail-actions"><button className="button button-primary" onClick={() => void actOnRun(runDetail.id, 'approve')} disabled={runDetail.state !== 'AWAITING_APPROVAL' || busy.startsWith('run-approve')}>Approve step</button><button className="button button-secondary" onClick={() => void actOnRun(runDetail.id, 'pause')} disabled={['COMPLETED', 'FAILED', 'CANCELLED', 'PAUSED'].includes(runDetail.state)}>Pause</button><button className="button button-secondary" onClick={() => void actOnRun(runDetail.id, 'resume')} disabled={runDetail.state !== 'PAUSED'}>Resume</button><button className="button button-danger" onClick={() => void actOnRun(runDetail.id, 'cancel')} disabled={['COMPLETED', 'FAILED', 'CANCELLED'].includes(runDetail.state)}>Cancel</button></div>
+            {runDetail.error && <div className="opencode-error">{runDetail.error}</div>}
+            <div className="supervisor-grid">
+              <div><h3>Plan ({runDetail.plan.length})</h3>{runDetail.plan.length === 0 ? <div className="empty-activity">No plan was generated.</div> : runDetail.plan.map((task, index) => <div className="supervisor-plan-task" key={index}><strong>{index + 1}. {task.title}</strong><span>{task.description}</span><small>Agent: {task.agentId} · depends on: {task.dependencies.length ? task.dependencies.join(', ') : 'none'} · review: {task.reviewRequired ? 'yes' : 'no'}</small><small>Acceptance: {task.acceptanceCriteria}</small></div>)}</div>
+              <div><h3>Decisions</h3>{runDetail.decisions?.length ? runDetail.decisions.map((decision, index) => <div className="supervisor-record" key={index}><strong>{String(decision.action)} {Number(decision.accepted) === 1 ? '✓' : '✕'}</strong><span>{String(decision.summary)}</span><small>{String(decision.timestamp)}</small></div>) : <div className="empty-activity">No decisions recorded.</div>}</div>
+              <div><h3>Verification</h3><div className="supervisor-verify"><span>Reviews: {runDetail.reviews?.length ?? 0}</span><span>Tests: {runDetail.tests?.length ?? 0}</span><span>Corrections: {runDetail.counters?.corrections ?? 0}</span><span>Reassignments: {runDetail.counters?.reassignments ?? 0}</span><span>Retries: {runDetail.counters?.retries ?? 0}</span></div>{runDetail.reviews?.map((review, index) => <div className="supervisor-record" key={`review-${index}`}><strong>Review · {String(review.verdict)}</strong><span>{String(review.task_id).slice(0, 8)} by {String(review.reviewer_agent_id)}</span></div>)}{runDetail.tests?.map((test, index) => <div className="supervisor-record" key={`test-${index}`}><strong>{Number(test.passed) === 1 ? 'Test passed' : Number(test.skipped) === 1 ? 'Test skipped' : 'Test failed'}</strong><span>{String(test.command)} · exit {String(test.exit_code ?? 'n/a')}</span></div>)}{coordination.conflicts.filter((conflict) => !conflict.resolved_at).slice(0, 3).map((conflict, index) => <div className="supervisor-record conflict-record" key={`conflict-${index}`}><strong>Unresolved conflict</strong><span>{String(conflict.summary)}</span></div>)}<div className="supervisor-record"><strong>Integration</strong><span>{String(runDetail.report?.integration ?? 'Not attempted')}</span></div></div>
+              <div><h3>Final report</h3>{runDetail.report ? <div className="supervisor-report"><strong>Status: {String(runDetail.report.status)}</strong><span>Tests: {String(runDetail.report.tests)}</span>{Array.isArray(runDetail.report.implemented) && (runDetail.report.implemented as unknown[]).map((item, index) => <span key={index}>• {String(item)}</span>)}{Array.isArray(runDetail.report.unverified) && (runDetail.report.unverified as unknown[]).map((item, index) => <span key={index}>Unverified: {String(item)}</span>)}{Array.isArray(runDetail.report.reasons) && (runDetail.report.reasons as unknown[]).map((item, index) => <span key={index}>Blocker: {String(item)}</span>)}</div> : <div className="empty-activity">No final report yet.</div>}</div>
+            </div>
+            <div className="supervisor-live"><h3>Live agent activity</h3>{events.filter((event) => ['AGENT_OUTPUT', 'AGENT_ERROR', 'TASK_UPDATED', 'TASK_COMPLETED', 'TASK_FAILED', 'COLLABORATION_MESSAGE'].includes(event.type)).slice(0, 8).map((event) => <ActivityRow key={event.id} event={event} />)}</div>
+          </section>}
         </div>}
 
         {section === 'activity' && <section className="panel full-panel"><PanelHeader icon={<Activity size={16} />} title="Workspace event stream" action={<span className="live-label"><span className={streamOnline ? 'status-dot online' : 'status-dot'} />{streamOnline ? 'LIVE' : 'DISCONNECTED'}</span>} /><p className="panel-description">Events are persisted locally and delivered over the backend WebSocket.</p>{events.length === 0 ? <div className="empty-state"><Activity size={22} /><strong>No activity yet</strong><span>Project, agent, and monitoring events will appear here.</span></div> : <div className="full-activity-list">{events.map((event) => <ActivityRow key={event.id} event={event} expanded />)}</div>}</section>}

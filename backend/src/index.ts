@@ -13,6 +13,7 @@ import { matchesProcessIdentity, readProcessIdentity } from './services/process-
 import { FilesystemMonitor, GitMonitor } from '@dualforge/monitoring';
 import type { AgentDescriptor, AppEvent, EventType, Project, SupervisorSettings, TaskStatus } from '@dualforge/shared';
 import { OllamaSupervisor, SupervisorContextEngine } from '@dualforge/supervisor';
+import { SupervisorEngine } from './services/supervisor-engine.js';
 import { createProjectDirectory, validateProjectDirectory } from '@dualforge/workspace';
 import { EventBus } from './events/event-bus.js';
 import { SqliteStore } from './database/store.js';
@@ -178,6 +179,7 @@ const taskCoordinator = new TaskCoordinator(
   Number(process.env.DUALFORGE_MAX_CONCURRENT_TASKS ?? 2),
   async (directory) => worktreeManager.canIsolate(directory),
 );
+const supervisorEngine = new SupervisorEngine({ store, bus, tasks: taskCoordinator, worktrees: worktreeManager, supervisor, contextEngine: supervisorContextEngine });
 for (const processRow of store.all<{ id: string; pid: number | null; agent_id: string; identity: string | null; started_at: string | null }>("SELECT id,pid,agent_id,identity,started_at FROM agent_processes WHERE status='running'")) {
   let alive = false;
   if (processRow.pid) {
@@ -192,6 +194,7 @@ for (const processRow of store.all<{ id: string; pid: number | null; agent_id: s
   await store.run('UPDATE agent_processes SET status=?,last_error=?,stopped_at=CASE WHEN ? THEN stopped_at ELSE ? END WHERE id=?', [status, detail, alive ? 1 : 0, new Date().toISOString(), processRow.id]);
 }
 await taskCoordinator.recoverInterruptedTasks();
+await supervisorEngine.recoverRuns();
 bus.subscribe('TASK_COMPLETED', async (event) => {
   const taskId = String(event.payload.taskId ?? '');
   const current = store.all<{ project_id: string; directory: string; agent_id: string }>('SELECT project_id,directory,agent_id FROM worktree_metadata WHERE task_id=?', [taskId])[0];
@@ -524,6 +527,53 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
     send(response, 200, events); return;
   }
   if (url.pathname === '/api/supervisor/health' && method === 'GET') { send(response, 200, await supervisor.health()); return; }
+  if (url.pathname === '/api/supervisor/status' && method === 'GET') {
+    send(response, 200, { emergencyStopped: supervisorEngine.isEmergencyStopped, limits: supervisorEngine.limits }); return;
+  }
+  if (url.pathname === '/api/supervisor/emergency-stop' && method === 'POST') { send(response, 200, await supervisorEngine.emergencyStop()); supervisorEngine.close(); return; }
+  if (url.pathname === '/api/supervisor/emergency-stop/clear' && method === 'POST') { send(response, 200, supervisorEngine.clearEmergencyStop()); return; }
+  if (url.pathname === '/api/supervisor/runs' && method === 'GET') {
+    const project = getActiveProject();
+    if (!project) throw new HttpError(400, 'NO_ACTIVE_PROJECT', 'Select a project first');
+    send(response, 200, supervisorEngine.listRuns(project.id)); return;
+  }
+  if (url.pathname === '/api/supervisor/runs' && method === 'POST') {
+    const project = getActiveProject();
+    if (!project) throw new HttpError(400, 'NO_ACTIVE_PROJECT', 'Select a project first');
+    await requireProjectDirectory(project.directory);
+    const body = await readBody(request);
+    try { send(response, 201, await supervisorEngine.createRun({ objective: String(body.objective ?? ''), mode: String(body.mode ?? 'semi-autonomous'), autonomousApproved: body.autonomousApproved === true }, project)); }
+    catch (error) {
+      if (error instanceof Error && /emergency|1–10000|requires explicit approval/i.test(error.message)) throw new HttpError(409, 'RUN_REJECTED', error.message);
+      throw new HttpError(502, 'SUPERVISOR_PLANNING_FAILED', error instanceof Error ? error.message : 'Planning failed');
+    }
+    return;
+  }
+  const supervisorRun = url.pathname.match(/^\/api\/supervisor\/runs\/([^/]+)$/);
+  if (supervisorRun && method === 'GET') {
+    const runId = decodeURIComponent(supervisorRun[1]!);
+    const detail = supervisorEngine.getRunDetail(runId);
+    if (detail.project_id !== getActiveProject()?.id) throw new HttpError(404, 'RUN_NOT_FOUND', 'Run does not belong to the active project');
+    send(response, 200, detail); return;
+  }
+  const supervisorRunAction = url.pathname.match(/^\/api\/supervisor\/runs\/([^/]+)\/(approve|pause|resume|cancel)$/);
+  if (supervisorRunAction && method === 'POST') {
+    const runId = decodeURIComponent(supervisorRunAction[1]!);
+    const action = supervisorRunAction[2];
+    const run = supervisorEngine.getRun(runId);
+    if (!run || run.project_id !== getActiveProject()?.id) throw new HttpError(404, 'RUN_NOT_FOUND', 'Run does not belong to the active project');
+    try {
+      const detail = action === 'approve' ? await supervisorEngine.approveRun(runId)
+        : action === 'pause' ? await supervisorEngine.pauseRun(runId)
+          : action === 'resume' ? await supervisorEngine.resumeRun(runId)
+            : await supervisorEngine.cancelRun(runId);
+      send(response, 200, detail);
+    } catch (error) {
+      if (error instanceof Error && /awaiting approval|emergency|cannot|not found|paused/i.test(error.message)) throw new HttpError(409, 'RUN_ACTION_REJECTED', error.message);
+      throw error;
+    }
+    return;
+  }
   if (url.pathname === '/api/supervisor/settings' && method === 'GET') { send(response, 200, supervisor.getSettings()); return; }
   if (url.pathname === '/api/supervisor/settings' && method === 'PUT') {
     const body = await readBody(request); const settings: SupervisorSettings = { provider: 'ollama', endpoint: String(body.endpoint ?? ''), model: String(body.model ?? '') };
@@ -838,6 +888,7 @@ async function shutdown(): Promise<void> {
   for (const stop of gitWatches.values()) stop();
   gitWatches.clear();
   try { await openCodeAdapter.stop(); } catch (error) { failures.push(error); }
+  try { supervisorEngine.close(); } catch (error) { failures.push(error); }
   try { await taskCoordinator.waitForIdle(); } catch (error) { failures.push(error); }
   for (const client of clients) client.close(1001, 'Server shutting down');
   try { await new Promise<void>((resolve) => websocket.close(() => server.close(() => resolve()))); }

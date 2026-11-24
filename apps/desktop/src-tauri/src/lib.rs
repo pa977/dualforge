@@ -3,6 +3,8 @@ use std::io::{Read, Write};
 #[cfg(not(debug_assertions))]
 use std::net::{SocketAddr, TcpStream};
 #[cfg(not(debug_assertions))]
+use std::path::PathBuf;
+#[cfg(not(debug_assertions))]
 use std::process::{Child, Command};
 #[cfg(not(debug_assertions))]
 use std::sync::Mutex;
@@ -43,9 +45,9 @@ pub fn run() {
 #[cfg(not(debug_assertions))]
 fn start_backend(app: &tauri::AppHandle, token: &str) -> Result<Option<Child>, Box<dyn std::error::Error>> {
     if backend_ready() { return Ok(None); }
-    let runtime = app.path().resolve("resources/node.exe", tauri::path::BaseDirectory::Resource)?;
-    let entry = app.path().resolve("resources/backend.mjs", tauri::path::BaseDirectory::Resource)?;
-    let data = app.path().app_data_dir()?;
+    let runtime = normalise_path(app.path().resolve("resources/node.exe", tauri::path::BaseDirectory::Resource)?);
+    let entry = normalise_path(app.path().resolve("resources/backend.mjs", tauri::path::BaseDirectory::Resource)?);
+    let data = normalise_path(app.path().app_data_dir()?);
     std::fs::create_dir_all(&data)?;
     let mut child = Command::new(runtime)
         .arg(entry)
@@ -54,7 +56,7 @@ fn start_backend(app: &tauri::AppHandle, token: &str) -> Result<Option<Child>, B
         .env("PORT", "4317")
         .env("DUALFORGE_DATA_DIR", data)
         .env("DUALFORGE_DESKTOP_SHUTDOWN_TOKEN", token)
-        .env("DUALFORGE_RUNTIME_RESOURCES", app.path().resolve("resources", tauri::path::BaseDirectory::Resource)?)
+        .env("DUALFORGE_RUNTIME_RESOURCES", normalise_path(app.path().resolve("resources", tauri::path::BaseDirectory::Resource)?))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -67,6 +69,15 @@ fn start_backend(app: &tauri::AppHandle, token: &str) -> Result<Option<Child>, B
     }
     let _ = child.kill();
     Err("DualForge backend did not become ready within 20 seconds".into())
+}
+
+#[cfg(not(debug_assertions))]
+fn normalise_path(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(stripped) if !stripped.is_empty() => PathBuf::from(stripped),
+        _ => path,
+    }
 }
 
 #[cfg(not(debug_assertions))]
