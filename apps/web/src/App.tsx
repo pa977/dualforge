@@ -506,6 +506,7 @@ function OpenCodePanel({ status, instruction, history, busy, onInstruction, onRe
     </div>
     <div className="opencode-details">
       <div><span>Executable</span><code title={status?.executablePath ?? ''}>{status?.executablePath ?? 'Not found'}</code></div>
+      <div><span>Default model</span><strong>{status?.model ?? 'opencode/beam-free'}</strong></div>
       <div><span>Owned process</span><strong>{status?.process.running ? `Running · PID ${status.process.pid ?? 'unknown'}` : 'Stopped'}</strong></div>
       <div><span>Server endpoint</span><code>{status?.process.endpoint ?? 'Not started'}</code></div>
       <div><span>Active project</span><strong>{status?.project?.name ?? 'No project selected'}</strong></div>

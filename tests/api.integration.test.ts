@@ -129,10 +129,11 @@ describeApi('Backend HTTP and WebSocket integration', () => {
 
   it('reports actual OpenCode discovery and does not claim unsupported adapters are controllable', async () => {
     const [status, agents] = await Promise.all([
-      request<{ installed: boolean; executablePath: string | null; version: string | null; supportLevel?: string }>('/opencode/status'),
+      request<{ installed: boolean; executablePath: string | null; version: string | null; model: string; supportLevel?: string }>('/opencode/status'),
       request<Array<{ id: string; supportLevel: string; capabilities: string[] }>>('/agents'),
     ]);
     expect(status.status).toBe(200);
+    expect(status.body.model).toBe(process.env.OPENCODE_MODEL || 'opencode/beam-free');
     expect(typeof status.body.installed).toBe('boolean');
     if (!status.body.installed) expect(status.body.executablePath).toBeNull();
     expect(agents.body.find((agent) => agent.id === 'opencode')).toMatchObject({ supportLevel: 'supported', capabilities: expect.arrayContaining(['task-submission', 'cancellation']) });

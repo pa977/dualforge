@@ -159,6 +159,7 @@ export interface SupervisorHealth {
 
 export interface OpenCodeStatus {
   installed: boolean;
+  model: string;
   executablePath: string | null;
   version: string | null;
   supportedVersion: boolean;

@@ -92,10 +92,13 @@ function parseOpenCodeModel(value: string | undefined): { providerID: string; mo
   return { providerID: trimmed.slice(0, slash), modelID: trimmed.slice(slash + 1) };
 }
 
+const DEFAULT_OPENCODE_MODEL = 'opencode/beam-free';
+const requestedOpenCodeModel = process.env.OPENCODE_MODEL?.trim();
+const configuredOpenCodeModel = parseOpenCodeModel(requestedOpenCodeModel) ? requestedOpenCodeModel! : DEFAULT_OPENCODE_MODEL;
 const openCodeAdapter = new OpenCodeAdapter({
   executablePath: process.env.OPENCODE_EXECUTABLE_PATH ?? null,
   hostname: '127.0.0.1',
-  model: parseOpenCodeModel(process.env.OPENCODE_MODEL),
+  model: parseOpenCodeModel(configuredOpenCodeModel),
   autoApprovePermissions: process.env.OPENCODE_AUTO_APPROVE !== '0',
   ...(process.env.OPENCODE_PORT ? { port: Number(process.env.OPENCODE_PORT) } : {}),
   initialSessions: store.all<Record<string, unknown>>('SELECT * FROM opencode_sessions ORDER BY started_at').map(toOpenCodeSession),
@@ -360,6 +363,7 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
     const session = latestSession ? toOpenCodeSession(latestSession) : null;
     send(response, 200, {
       installed: status.installed,
+      model: configuredOpenCodeModel,
       executablePath: status.executablePath ?? (savedInstallation?.executable_path ? String(savedInstallation.executable_path) : null),
       version: status.version ?? (savedInstallation?.version ? String(savedInstallation.version) : null),
       supportedVersion: status.supportedVersion,
