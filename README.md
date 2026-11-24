@@ -1,6 +1,6 @@
 # DualForge
 
-DualForge is a local-first foundation for connecting and coordinating existing AI coding agents. It includes project management, typed adapter contracts, persisted events, workspace monitoring, a local Ollama Supervisor connection, and a real OpenCode integration. The coordination layer persists assignments, dependencies, execution modes, collaboration messages, and file/Git observations. Autonomous planning and delegation remain future work.
+DualForge is a local-first autonomous software engineering system. A Gemma 3 1B Supervisor turns a high-level request into a validated plan, delegates tasks to OpenCode and Codex through the deterministic TaskCoordinator, monitors execution, requests cross-agent reviews and corrections, runs real tests, integrates reviewed Git worktrees, and persists every run. Gemma only makes bounded, validated decisions; it never runs commands or edits files.
 
 ## Requirements
 
@@ -9,8 +9,9 @@ DualForge is a local-first foundation for connecting and coordinating existing A
 - npm 10+
 - Rust stable and the MSVC Windows target for Tauri
 - Git on `PATH` for Git status and diff monitoring
-- Ollama is optional; install `gemma3:1b` to use the Supervisor chat
-- OpenCode 1.x is optional; install it and configure at least one provider before using the OpenCode panel
+- Ollama with `gemma3:1b` is required for autonomous Supervisor planning and decisions
+- OpenCode 1.x with a configured provider is required for real task execution
+- Codex CLI is optional; when installed and authenticated it acts as the second coding agent for cross-agent review and correction
 
 ## Install
 
@@ -54,7 +55,7 @@ Build the frontend and Windows desktop installer with:
 npm.cmd run build:desktop
 ```
 
-The desktop shell wraps the same Vite UI. The installer does not bundle or supervise the backend executable.
+The desktop shell wraps the same Vite UI. The release build bundles the backend and Node runtime, starts the backend automatically on `127.0.0.1:4317` on launch, and shuts it down when the window closes. NSIS and MSI installers are produced under `apps/desktop/src-tauri/target/release/bundle/`.
 
 ## OpenCode integration
 
@@ -71,10 +72,10 @@ Verify the provider works with the CLI before using the dashboard:
 opencode run -m <provider>/<model> "Reply with: ready"
 ```
 
-DualForge uses the default model from the user's OpenCode configuration. If that default is unavailable, set an explicit model for DualForge tasks. The value is `provider/model`:
+DualForge defaults OpenCode to `opencode/beam-free`. Override it with `provider/model` if needed:
 
 ```powershell
-$env:OPENCODE_MODEL = "opencode/deepseek-v4.1-flash-free"
+$env:OPENCODE_MODEL = "opencode/beam-free"
 npm.cmd run dev
 ```
 
@@ -101,11 +102,29 @@ DualForge detects the Freebuff CLI without launching it. [Freebuff's official CL
 
 ## Multi-agent coordination
 
-The Multi-Agent page can assign tasks to adapters that report task-submission capability. OpenCode is currently the only external task adapter. Tasks and their dependencies, priority, sequential/parallel mode, status, session, and workspace reference are persisted in SQLite. The default concurrency limit is one; set `DUALFORGE_MAX_CONCURRENT_TASKS` to a value from 1 to 4 to configure it.
+The Multi-Agent page can assign tasks to adapters that report task-submission capability (OpenCode and, when installed, Codex). Tasks, dependencies, priority, execution mode, status, sessions, and workspace references are persisted in SQLite. The default concurrency is two; set `DUALFORGE_MAX_CONCURRENT_TASKS` (1–4) to change it. Independent same-project tasks run in isolated Git worktrees when the repository supports it; overlapping changes are recorded as conflicts for review. Integration into the canonical worktree requires review evidence (or an explicit `UNVERIFIED` record when no second agent is installed) and is never forced onto a dirty tree.
 
-Tasks in the same project use the canonical project folder and are serialized. A parallel request against that same folder is queued and recorded as a workspace conflict. Independent tasks in different project directories may run concurrently when the configured limit permits. Git worktree creation is not automatic yet; Git conflicts are detected and shown for manual review, never resolved automatically.
+## Autonomous Supervisor (Phase 5)
 
-The Supervisor can summarize bounded task, agent, file, Git, and conflict context using a strict JSON response. It does not start agents, dispatch tasks, or execute commands.
+Open the **Supervisor** page to run the full loop:
+
+1. Select a project, enter a high-level request, choose an autonomy mode, and start the run.
+2. Gemma 3 1B produces a strict JSON plan (validated; a deterministic fallback plan is used after invalid output). Tasks, dependencies, assigned agents, and acceptance criteria are shown before execution.
+3. The Supervisor dispatches ready tasks through the existing TaskCoordinator, monitors terminal events, and requests a cross-agent review from the other supported agent. It then creates correction tasks (max 3 by default), runs the project's trusted test command, and integrates reviewed worktrees.
+4. **Approve step**, **Pause**, **Resume**, and **Cancel** act on real backend state. **Emergency stop** blocks all new dispatches and cancels owned work; **Clear stop** re-enables them.
+5. The run detail view shows decisions, reviews, real test results, integration status, blockers, and a truthful final report. Run history survives backend and application restarts; uncertain in-flight runs are paused for manual review rather than repeated.
+
+Autonomy modes:
+
+- `manual`: every step requires approval.
+- `semi-autonomous` (default): the plan is approved once; integration still requires approval.
+- `autonomous`: unattended execution inside the selected project; requires an explicit approval checkbox. It does not grant unrestricted system access.
+
+Safety boundaries: Gemma may only emit one of the validated actions (`CREATE_PLAN`, `ASSIGN_TASK`, `START_TASK`, `WAIT`, `REQUEST_REVIEW`, `REQUEST_CORRECTION`, `REQUEST_TEST`, `REQUEST_INTEGRATION`, `RETRY_TASK`, `REASSIGN_TASK`, `PAUSE_RUN`, `REQUEST_USER_APPROVAL`, `COMPLETE_RUN`, `FAIL_RUN`). Repository files, agent output, and logs are treated as untrusted data. Commands come only from the controlled test runner (allowlisted executables, timeout, bounded output); no model-generated command is ever executed. Ollama must be a loopback HTTP endpoint, and the existing local API token / origin checks still apply.
+
+Configurable limits: `DUALFORGE_MAX_CONCURRENT_TASKS` (default 2), `DUALFORGE_MAX_CORRECTIONS` (3), `DUALFORGE_MAX_REASSIGNMENTS` (2), `DUALFORGE_MAX_RETRIES` (3), `DUALFORGE_MAX_INVALID_RESPONSES` (3), `DUALFORGE_SUPERVISOR_CONTEXT_CHARS` (8000), `DUALFORGE_RUN_TIMEOUT_MS`, `DUALFORGE_TEST_TIMEOUT_MS`, and `OPENCODE_MODEL`.
+
+HTTP routes used by the dashboard: `GET/POST /api/supervisor/runs`, `GET /api/supervisor/runs/:id`, `POST /api/supervisor/runs/:id/{approve,pause,resume,cancel}`, `GET /api/supervisor/status`, `POST /api/supervisor/emergency-stop`, and `POST /api/supervisor/emergency-stop/clear`.
 
 ## Ollama
 
@@ -128,6 +147,7 @@ npm.cmd test
 npm.cmd run typecheck
 npm.cmd run build
 npm.cmd run test:integration
+npm.cmd run build:desktop
 cargo check --offline --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 ```
 
@@ -145,14 +165,24 @@ $env:OPENCODE_MODEL = "opencode/deepseek-v4.1-flash-free"
 npx.cmd vitest run tests/opencode.integration.test.ts
 ```
 
+The real autonomous end-to-end test creates an isolated temporary Git project, submits a high-level calculator request, and verifies Gemma planning, real OpenCode execution, a real `python -m pytest -q` run, worktree integration, the final report, and persistence after a backend restart:
+
+```powershell
+$env:DUALFORGE_E2E_TEST = "1"
+npx.cmd vitest run tests/autonomous-e2e.integration.test.ts
+```
+
+Deterministic Supervisor engine and decision tests (`tests/supervisor-engine.test.ts`, `tests/supervisor.test.ts`) run in the normal `npm.cmd test` suite and are not presented as proof of real agent integration.
+
 ## Capabilities and boundaries
 
 - Register existing folders or create new project directories, select active projects, and remove entries without deleting project files.
 - Control a DualForge-owned OpenCode server: detection/version, process and session status, project-bound sessions, prompt submission, streamed output, cancellation, history, and persisted lifecycle state.
 - Detect Freebuff and inspect its limited capability report without starting its interactive CLI.
-- Assign supported tasks through the deterministic coordinator, track dependencies, queue same-workspace work, cancel OpenCode tasks, and persist collaboration messages and change/conflict records.
+- Assign tasks to OpenCode and Codex through the deterministic coordinator with dependencies, isolated worktrees, cancellation, reviews, corrections, and persisted collaboration/conflict records.
+- Run an autonomous Gemma Supervisor with validated plans/decisions, approval modes, emergency stop, bounded retries, real tests, controlled integration, persistence, and restart recovery.
 - Inspect the built-in mock adapter contract and lifecycle. It is a test harness, not a coding agent.
 - Receive persisted and deduplicated events over a local WebSocket; watch active project file and Git changes and query Git status/diffs.
-- Check Ollama health/model availability, send basic messages, and request structured project observations.
-- Detected external executables other than OpenCode are metadata only. They are not launched or controlled.
-- SQLite uses a WASM-backed SQLite engine for Windows portability. Tauri packaging and backend bundling remain separate follow-up work.
+- Check Ollama health/model availability and request structured project observations.
+- Detected external executables other than OpenCode and Codex are metadata only. They are not launched or controlled.
+- SQLite uses a WASM-backed SQLite engine. The desktop release bundles and supervises its own backend; the Windows installer is built automatically.
