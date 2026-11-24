@@ -6,7 +6,7 @@ export interface ProcessIdentity { executablePath: string; startedAt: string; }
 export function readProcessIdentity(pid: number): ProcessIdentity | null {
   if (process.platform !== 'win32' || !Number.isSafeInteger(pid) || pid < 1) return null;
   const command = `$p=Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}"; if($p){$d=([DateTime]$p.CreationDate).ToUniversalTime().ToString('o'); @{path=$p.ExecutablePath;startedAt=$d}|ConvertTo-Json -Compress}`;
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   if (result.status !== 0 || !result.stdout.trim()) return null;
   try {
     const identity = JSON.parse(result.stdout) as { path?: unknown; startedAt?: unknown };

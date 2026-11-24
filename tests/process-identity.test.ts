@@ -15,5 +15,5 @@ describe('owned process identity recovery', () => {
     const identity = readProcessIdentity(process.pid);
     expect(identity?.executablePath.toLowerCase()).toBe(path.resolve(process.execPath).toLowerCase());
     expect(identity?.startedAt).toBeTruthy();
-  }, 10000);
+  }, 20000);
 });
