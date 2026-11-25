@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { access, constants } from 'node:fs/promises';
+import { access, constants, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentCapability, AgentSession } from '@dualforge/shared';
 import type { AgentAdapter, AgentDiscoveryResult } from '../../index.js';
@@ -38,7 +38,7 @@ export class CodexAdapter implements AgentAdapter {
   private readonly timeoutMs: number;
 
   constructor(private readonly options: CodexAdapterOptions = {}) {
-    this.executablePath = options.executablePath ?? null;
+    this.executablePath = options.executablePath ?? process.env.CODEX_EXECUTABLE_PATH ?? null;
     this.timeoutMs = options.timeoutMs ?? 30 * 60 * 1000;
   }
 
@@ -166,8 +166,28 @@ export class CodexAdapter implements AgentAdapter {
       try { await access(this.executablePath, constants.F_OK); return this.executablePath; } catch { this.executablePath = null; }
     }
     const result = spawnSync(process.platform === 'win32' ? 'where.exe' : 'which', ['codex'], { encoding: 'utf8', windowsHide: true, timeout: 5000, shell: false });
-    const found = result.status === 0 ? result.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean) : undefined;
-    return found ?? null;
+    const candidates = result.status === 0 ? result.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [];
+    const executable = candidates.find((candidate) => candidate.toLowerCase().endsWith('.exe')) ?? candidates[0];
+    if (!executable) return null;
+    if (process.platform === 'win32' && !executable.toLowerCase().endsWith('.exe')) {
+      const npmRoot = spawnSync('cmd.exe', ['/c', 'npm.cmd', 'root', '-g'], { encoding: 'utf8', windowsHide: true, timeout: 8000, shell: false });
+      if (npmRoot.status === 0) {
+        const nativeRoot = path.join(npmRoot.stdout.trim(), '@openai', 'codex', 'node_modules', '@openai');
+        try {
+          const packages = await readdir(nativeRoot, { withFileTypes: true });
+          for (const pkg of packages) {
+            if (!pkg.isDirectory() || !/^codex-win32-/.test(pkg.name)) continue;
+            const vendorRoot = path.join(nativeRoot, pkg.name, 'vendor');
+            for (const target of await readdir(vendorRoot, { withFileTypes: true })) {
+              if (!target.isDirectory()) continue;
+              const native = path.join(vendorRoot, target.name, 'bin', 'codex.exe');
+              try { await access(native, constants.F_OK); return native; } catch { /* Try the next target. */ }
+            }
+          }
+        } catch { /* The npm package layout is unavailable; fall back to the shim. */ }
+      }
+    }
+    return executable;
   }
 }
 

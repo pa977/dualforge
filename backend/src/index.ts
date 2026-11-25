@@ -474,6 +474,7 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
     const rows = [...discovered];
     for (const item of foundExecutables) {
       const registration = discovery.listManualRegistrations().find((entry) => entry.command === item.command)!;
+      if (registry.get(registration.id)) continue;
       const existing = store.all<Record<string, unknown>>('SELECT connection_status FROM agents WHERE id=?', [registration.id])[0];
       const descriptor: AgentDescriptor = { id: registration.id, name: registration.name, integrationType: 'cli', detectionState: item.detected ? 'detected' : 'not-found', connectionStatus: (existing?.connection_status as AgentDescriptor['connectionStatus'] | undefined) ?? 'disconnected', supportLevel: 'unsupported', executablePath: item.executablePath, capabilities: [], available: item.detected, updatedAt: new Date().toISOString() };
       await persistAgentDescriptor(descriptor);
