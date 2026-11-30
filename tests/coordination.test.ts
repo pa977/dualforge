@@ -100,6 +100,44 @@ describe('Task coordinator', () => {
     expect(ctx.store.all('SELECT * FROM conflict_records')).toHaveLength(0);
   });
 
+  it('schedules three distinct coding agents with worktree isolation and configurable concurrency', async () => {
+    const ctx = await setup(); activeStores.push(ctx);
+    const now = new Date().toISOString();
+    for (const id of ['codex', 'antigravity']) {
+      await ctx.store.run('INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,capabilities,available,updated_at) VALUES (?,?,?,?,?,?,?,?,?)', [id, id, 'cli', 'detected', 'connected', 'supported', '["task-submission"]', 1, now]);
+      await ctx.store.run('INSERT INTO agent_capabilities (agent_id,capability,supported,details,updated_at) VALUES (?,?,?,?,?)', [id, 'task-submission', 1, null, now]);
+    }
+    const coordinator = new TaskCoordinator(ctx.store, ctx.bus, ctx.service, async (task) => {
+      ctx.dispatched.push(task.id);
+      return { sessionId: `session-${task.id}`, workspaceRef: `${task.workspaceRef}-${task.id}`, strategy: 'git-worktree' };
+    }, async () => undefined, 3, async () => true);
+    const tasks = await Promise.all((['opencode', 'codex', 'antigravity'] as const).map((agentId) => coordinator.createAssignedTask({ projectId: 'p1', agentId, title: `${agentId} task`, description: 'Independent implementation', executionMode: 'parallel' })));
+    await coordinator.waitForIdle();
+    expect(tasks.map((task) => coordinator.getTask(task.id)?.status)).toEqual(['running', 'running', 'running']);
+    expect(ctx.dispatched).toHaveLength(3);
+    expect(ctx.store.all<{ agent_id: string; strategy: string }>('SELECT agent_id,strategy FROM workspace_associations WHERE project_id=?', ['p1']).map((row) => row.agent_id).sort()).toEqual(['antigravity', 'codex', 'opencode']);
+  });
+
+  it('enforces a per-run concurrency ceiling while allowing later tasks to proceed', async () => {
+    const ctx = await setup(); activeStores.push(ctx);
+    const now = new Date().toISOString();
+    for (const id of ['codex', 'antigravity']) {
+      await ctx.store.run('INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,capabilities,available,updated_at) VALUES (?,?,\'cli\',\'detected\',\'connected\',\'supported\',?,1,?)', [id, id, '["task-submission"]', now]);
+      await ctx.store.run('INSERT INTO agent_capabilities (agent_id,capability,supported,updated_at) VALUES (?,\'task-submission\',1,?)', [id, now]);
+    }
+    const coordinator = new TaskCoordinator(ctx.store, ctx.bus, ctx.service, async (task) => {
+      ctx.dispatched.push(task.id);
+      return { sessionId: `group-${task.id}`, workspaceRef: `${task.workspaceRef}-${task.id}` };
+    }, async () => undefined, 3, async () => true);
+    const tasks = await Promise.all(['opencode', 'codex', 'antigravity'].map((agentId) => coordinator.createAssignedTask({ projectId: 'p1', agentId, title: `Run task ${agentId}`, description: 'Independent task', executionMode: 'parallel', coordinationGroup: 'run-1', groupConcurrency: 2 })));
+    await coordinator.waitForIdle();
+    expect(ctx.dispatched).toHaveLength(2);
+    const running = tasks.find((task) => coordinator.getTask(task.id)?.status === 'running')!;
+    await ctx.service.complete(running.id, 'p1', `group-${running.id}`, running.assignedAgentId!);
+    await coordinator.waitForIdle();
+    expect(ctx.dispatched).toHaveLength(3);
+  });
+
   it('persists a blocked task instead of pretending Freebuff can accept work', async () => {
     const ctx = await setup(); activeStores.push(ctx);
     const now = new Date().toISOString();

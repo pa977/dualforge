@@ -96,13 +96,29 @@ Notes and boundaries:
 - Output is persisted per session (last 20,000 characters) and streamed to the UI through the authenticated local WebSocket.
 - Real task execution requires installed OpenCode plus valid provider credentials; the panel reports connection errors instead of fabricating progress.
 
+## Antigravity CLI integration
+
+DualForge detects the `agy` executable (including `%LOCALAPPDATA%\agy\bin\agy.exe`), reads its version and model list, and uses the official headless print mode (`-p`, `--output-format stream-json`) with `--mode accept-edits`. No permission-bypass flag, GUI automation, or screen scraping is used. Sign in once with an interactive `agy` session; headless runs reuse those cached credentials.
+
+The Agents page shows installation, connection, authentication, version, models, capabilities, current task, live events, connect/disconnect, model/timeout configuration, and an enable switch. The Coordinator, Gemma Supervisor planning, cross-agent review, correction, and Git worktree isolation treat Antigravity as a third coding agent. Default concurrency remains two; `DUALFORGE_MAX_CONCURRENT_TASKS=3` enables three simultaneous tasks.
+
+Live verification (opt-in):
+
+```powershell
+$env:DUALFORGE_ANTIGRAVITY_TEST = "1"
+npx.cmd vitest run tests/antigravity.integration.test.ts
+$env:DUALFORGE_THREE_AGENT_TEST = "1"
+$env:OPENCODE_MODEL = "opencode/beam-free"
+npx.cmd vitest run tests/three-agent.integration.test.ts
+```
+
 ## Freebuff integration
 
 DualForge detects the Freebuff CLI without launching it. [Freebuff's official CLI workflow](https://github.com/CodebuffAI/freebuff/blob/main/freebuff/cli/release/README.md) is interactive; its [implementation guide](https://freebuff.com/perspectives/blog/implementation-guide/how-to-try-ai-assisted-development-for-free-with-zero-setup) describes running it in a project terminal. DualForge does not automate its terminal interface or claim support for headless task submission, session control, streaming, or cancellation. The Agents page shows this as a limited integration, and unsupported operations return `AGENT_CAPABILITY_UNSUPPORTED`.
 
 ## Multi-agent coordination
 
-The Multi-Agent page can assign tasks to adapters that report task-submission capability (OpenCode and, when installed, Codex). Tasks, dependencies, priority, execution mode, status, sessions, and workspace references are persisted in SQLite. The default concurrency is two; set `DUALFORGE_MAX_CONCURRENT_TASKS` (1–4) to change it. Independent same-project tasks run in isolated Git worktrees when the repository supports it; overlapping changes are recorded as conflicts for review. Integration into the canonical worktree requires review evidence (or an explicit `UNVERIFIED` record when no second agent is installed) and is never forced onto a dirty tree.
+The Multi-Agent page assigns tasks to available coding adapters. Supervisor runs default to the `ALL_AVAILABLE` collaboration policy, with `BALANCED` and `SINGLE_AGENT` options. Concurrency defaults to two; set `DUALFORGE_MAX_CONCURRENT_TASKS` (1–3) for the runtime ceiling, then choose a lower per-run limit in the Supervisor. Independent same-project tasks run in isolated Git worktrees when the repository supports it; without safe worktrees, the run explicitly reduces concurrency to one. Integration into the canonical worktree is reviewed and never forced onto a dirty tree.
 
 ## Autonomous Supervisor (Phase 5)
 

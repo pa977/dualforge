@@ -11,7 +11,8 @@ describe('Supervisor context and structured observations', () => {
   it('rejects invalid agents and dependencies in generated plans', () => {
     const task = { title: 'Build API', description: 'Implement endpoint', agentId: 'codex', dependencies: [], acceptanceCriteria: 'Endpoint responds', reviewRequired: true };
     expect(validatePlan({ tasks: [task] }, ['codex'])).toHaveLength(1);
-    expect(() => validatePlan({ tasks: [{ ...task, agentId: 'unknown' }] }, ['codex'])).toThrow('Invalid coding agent');
+    expect(() => validatePlan({ tasks: [{ ...task, agentId: 'unknown' }] }, ['codex'])).toThrow('unavailable');
+    expect(validatePlan({ tasks: [{ ...task, agentId: 'future-agent.v2' }] }, ['future-agent.v2'])[0]?.agentId).toBe('future-agent.v2');
     expect(() => validatePlan({ tasks: [{ ...task, dependencies: [0] }] }, ['codex'])).toThrow('Dependencies');
   });
 

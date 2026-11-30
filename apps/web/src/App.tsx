@@ -23,19 +23,32 @@ async function getApiToken(): Promise<string> {
 type GitState = { branch: string; changes: string[] };
 type Section = 'dashboard' | 'projects' | 'agents' | 'coordination' | 'supervisor' | 'activity' | 'settings';
 type SupervisorMode = 'manual' | 'semi-autonomous' | 'autonomous';
+type CollaborationPolicy = 'ALL_AVAILABLE' | 'BALANCED' | 'SINGLE_AGENT';
 type SupervisorPlanTask = { title: string; description: string; agentId: string; dependencies: number[]; acceptanceCriteria: string; reviewRequired: boolean };
 type SupervisorRun = {
   id: string; project_id: string; objective: string; mode: SupervisorMode; state: string;
+  collaborationPolicy: CollaborationPolicy; maxConcurrency: number; selectedAgentId: string | null;
+  eligibleAgents: string[]; excludedAgents: Array<{ id?: string | null; reason?: string }>;
   plan: SupervisorPlanTask[]; plan_source: string | null; error: string | null;
   report: Record<string, unknown> | null; counters: Record<string, number>; checkpoint: Record<string, unknown>;
   emergencyStopped: boolean; created_at: string; updated_at: string; completed_at: string | null;
   tasks?: Array<Record<string, unknown>>; decisions?: Array<Record<string, unknown>>;
+  executionTasks?: Array<{ id: string; title: string; status: string; assigned_agent_id: string | null }>;
   reviews?: Array<Record<string, unknown>>; tests?: Array<Record<string, unknown>>;
 };
 type SupervisorStatus = { emergencyStopped: boolean; limits: Record<string, number> };
 type CoordinationOverview = { agents: AgentDescriptor[]; tasks: DevelopmentTask[]; changes: Array<Record<string, unknown>>; conflicts: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>>; maxConcurrency: number };
 type TaskOutputEvent = { id: string; type: string; payload: Record<string, unknown>; timestamp: string };
 type FreebuffUIStatus = { detectionState: string; executablePath: string | null; version: string | null; connectionStatus: string; supportLevel: string; activeProject: Project | null; supportedActions: string[]; unsupportedOperations: string[]; explanation: string };
+type AntigravityStatus = {
+  installed: boolean; detectionState: string; connectionStatus: string; supportLevel: string;
+  executablePath: string | null; version: string | null; detectedVersion: string | null;
+  authenticated: boolean; models: string[]; model: string; timeoutMs: number; enabled: boolean;
+  activeTaskCount: number; sessions: Array<{ id: string; status: string; projectId: string | null; startedAt: string }>;
+  capabilities: { supported: string[]; unsupported: string[]; executionMode: string };
+  currentTask: { id: string; title: string; status: string; session_id: string | null } | null;
+  lastActivityAt: string | null; activeProject: { id: string; name: string; directory: string } | null; error: string | null;
+};
 
 async function api<T>(route: string, options?: RequestInit, retry = true): Promise<T> {
   const token = await getApiToken();
@@ -76,12 +89,16 @@ export function App() {
   const [events, setEvents] = useState<AppEvent[]>([]);
   const [health, setHealth] = useState<SupervisorHealth | null>(null);
   const [openCode, setOpenCode] = useState<OpenCodeStatus | null>(null);
+  const [antigravity, setAntigravity] = useState<AntigravityStatus | null>(null);
+  const [antigravityInstruction, setAntigravityInstruction] = useState('');
+  const [antigravityDraft, setAntigravityDraft] = useState({ model: '', timeoutMs: 1800000, enabled: true });
   const [freebuff, setFreebuff] = useState<FreebuffUIStatus | null>(null);
   const [openCodeInstruction, setOpenCodeInstruction] = useState('');
   const [openCodeHistory, setOpenCodeHistory] = useState<unknown[]>([]);
   const [settings, setSettings] = useState<SupervisorSettings>({ provider: 'ollama', endpoint: 'http://127.0.0.1:11434', model: 'gemma3:1b' });
   const [settingsDraft, setSettingsDraft] = useState<SupervisorSettings>({ provider: 'ollama', endpoint: 'http://127.0.0.1:11434', model: 'gemma3:1b' });
   const settingsDirty = useRef(false);
+  const antigravityDirty = useRef(false);
   const [git, setGit] = useState<GitState | null>(null);
   const [streamOnline, setStreamOnline] = useState(false);
   const [backendOnline, setBackendOnline] = useState(false);
@@ -114,10 +131,14 @@ export function App() {
   const [supervisorStatus, setSupervisorStatus] = useState<SupervisorStatus | null>(null);
   const [objective, setObjective] = useState('');
   const [runMode, setRunMode] = useState<SupervisorMode>('semi-autonomous');
+  const [collaborationPolicy, setCollaborationPolicy] = useState<CollaborationPolicy>('ALL_AVAILABLE');
+  const [selectedAgentId, setSelectedAgentId] = useState('');
+  const [maxConcurrency, setMaxConcurrency] = useState(2);
   const [autonomousApproved, setAutonomousApproved] = useState(false);
 
   const activeProject = useMemo(() => projects.find((project) => project.isActive), [projects]);
   useEffect(() => { setDiff(''); setOpenCodeHistory([]); setSupervisorObservation(null); setTaskOutput([]); setTaskOutputId(''); setCoordinationDependencies([]); setSelectedRunId(''); setRunDetail(null); }, [activeProject?.id]);
+  useEffect(() => { const limit = supervisorStatus?.limits.maxConcurrency; if (limit) setMaxConcurrency((current) => Math.max(1, Math.min(current, limit))); }, [supervisorStatus?.limits.maxConcurrency]);
   const activeTasks = useMemo(() => tasks.filter((task) => task.project_id === activeProject?.id), [tasks, activeProject]);
   const coordinatedTasks = useMemo(() => coordination.tasks.filter((task) => task.projectId === activeProject?.id), [coordination.tasks, activeProject]);
   const assignableAgents = useMemo(() => agents.filter((agent) => agent.supportLevel === 'supported' && agent.available && agent.capabilities.includes('task-submission')), [agents]);
@@ -128,10 +149,11 @@ export function App() {
     const first = initialLoad.current;
     if (first) setLoading(true);
     try {
-      const [projectRows, agentRows, eventRows, healthRow, settingsRow, taskRows, openCodeRow, freebuffRow, statusRow] = await Promise.all([
+      const [projectRows, agentRows, eventRows, healthRow, settingsRow, taskRows, openCodeRow, freebuffRow, statusRow, antigravityRow] = await Promise.all([
         api<Project[]>('/projects'), api<AgentDescriptor[]>('/agents'), api<AppEvent[]>('/events?limit=80'),
         api<SupervisorHealth>('/supervisor/health'), api<SupervisorSettings>('/supervisor/settings'), api<Array<{ id: string; project_id: string; title: string; status: string; assigned_agent_id?: string | null }>>('/tasks'),
         api<OpenCodeStatus>('/opencode/status'), api<FreebuffUIStatus>('/freebuff/status'), api<SupervisorStatus>('/supervisor/status'),
+        api<AntigravityStatus>('/antigravity/status'),
       ]);
       if (sequence !== loadSequence.current) return;
       const activeId = projectRows.find((project) => project.isActive)?.id;
@@ -141,7 +163,7 @@ export function App() {
       if (sequence !== loadSequence.current) return;
       setProjects(projectRows); setAgents(agentRows); setEvents(eventRows); setHealth(healthRow); setSettings(settingsRow);
       if (!settingsDirty.current) setSettingsDraft(settingsRow);
-      setTasks(taskRows); setOpenCode(openCodeRow); setCoordination(coordinationRow); setFreebuff(freebuffRow); setSupervisorStatus(statusRow); setRuns(runRows); setBackendOnline(true); setError('');
+      setTasks(taskRows); setOpenCode(openCodeRow); setCoordination(coordinationRow); setFreebuff(freebuffRow); setSupervisorStatus(statusRow); setRuns(runRows); setAntigravity(antigravityRow); if (!antigravityDirty.current) setAntigravityDraft({ model: antigravityRow.model, timeoutMs: antigravityRow.timeoutMs, enabled: antigravityRow.enabled }); setBackendOnline(true); setError('');
       setCoordinationAgentId((current) => current || (coordinationRow.agents.some((agent) => agent.id === 'opencode' && agent.supportLevel === 'supported' && agent.available) ? 'opencode' : ''));
       if (activeId) {
         const gitState = await api<GitState>('/git/status').catch(() => null); setGit(gitState);
@@ -191,7 +213,7 @@ export function App() {
           reconnecting = true;
           retry = setTimeout(connect, 3000);
         };
-      }).catch(() => { if (alive) retry = setTimeout(connect, 3000); });
+      }).catch(() => { if (alive) { reconnecting = true; retry = setTimeout(connect, 3000); } });
     };
     connect();
     return () => { alive = false; clearTimeout(retry); clearTimeout(refresh); socket?.close(); };
@@ -282,6 +304,39 @@ export function App() {
     const sessionId = openCode?.session?.id;
     if (!sessionId) return;
     await runAction('opencode-history', async () => { setOpenCodeHistory(await api<unknown[]>(`/opencode/history?sessionId=${encodeURIComponent(sessionId)}`)); });
+  }
+
+  async function refreshAntigravity() {
+    await runAction('antigravity-refresh', async () => { setAntigravity(await api<AntigravityStatus>('/antigravity/status')); });
+  }
+
+  async function connectAntigravity() {
+    await runAction('antigravity-connect', async () => { setAntigravity(await api<AntigravityStatus>('/antigravity/connect', { method: 'POST' })); await load(); });
+  }
+
+  async function disconnectAntigravity() {
+    await runAction('antigravity-disconnect', async () => { setAntigravity(await api<AntigravityStatus>('/antigravity/disconnect', { method: 'POST' })); await load(); });
+  }
+
+  async function saveAntigravitySettings(event: React.FormEvent) {
+    event.preventDefault();
+    await runAction('antigravity-settings', async () => {
+      const saved = await api<AntigravityStatus>('/antigravity/settings', { method: 'PUT', body: JSON.stringify({ model: antigravityDraft.model, timeoutMs: antigravityDraft.timeoutMs, enabled: antigravityDraft.enabled }) });
+      antigravityDirty.current = false; setAntigravity(saved); setNotice('Antigravity settings saved'); await load();
+    });
+  }
+
+  async function submitAntigravityTask(event: React.FormEvent) {
+    event.preventDefault();
+    if (!antigravityInstruction.trim()) return;
+    await runAction('antigravity-task', async () => {
+      const result = await api<{ task: { id: string }; sessionId: string }>('/antigravity/task', { method: 'POST', body: JSON.stringify({ instruction: antigravityInstruction }) });
+      setAntigravityInstruction(''); setNotice(`Task ${result.task.id} submitted to Antigravity`); await load();
+    });
+  }
+
+  async function cancelAntigravityTask(sessionId: string) {
+    await runAction('antigravity-cancel', async () => { await api('/antigravity/cancel', { method: 'POST', body: JSON.stringify({ sessionId }) }); await load(); });
   }
 
   async function testSupervisor() {
@@ -395,7 +450,7 @@ export function App() {
     event.preventDefault();
     if (!activeProject || !objective.trim()) return;
     await runAction('supervisor-run-start', async () => {
-      const run = await api<SupervisorRun>('/supervisor/runs', { method: 'POST', body: JSON.stringify({ objective: objective.trim(), mode: runMode, autonomousApproved }) });
+      const run = await api<SupervisorRun>('/supervisor/runs', { method: 'POST', body: JSON.stringify({ objective: objective.trim(), mode: runMode, autonomousApproved, collaborationPolicy, selectedAgentId: collaborationPolicy === 'SINGLE_AGENT' ? selectedAgentId : undefined, maxConcurrency }) });
       setObjective(''); setSelectedRunId(run.id); setRunDetail(run);
       setNotice(`Supervisor run ${run.id.slice(0, 8)} created · ${run.state}`); await load();
     });
@@ -473,6 +528,8 @@ export function App() {
 
             <OpenCodePanel status={openCode} instruction={openCodeInstruction} history={openCodeHistory} busy={busy} onInstruction={setOpenCodeInstruction} onRefresh={() => void refreshOpenCode()} onConnect={() => void connectOpenCode()} onDisconnect={() => void disconnectOpenCode()} onStartSession={() => void startOpenCodeSession()} onSubmit={(event) => void submitOpenCodeTask(event)} onCancel={() => void cancelOpenCodeTask()} onHistory={() => void loadOpenCodeHistory()} />
 
+            <AntigravityPanel status={antigravity} instruction={antigravityInstruction} draft={antigravityDraft} busy={busy} events={events} onInstruction={setAntigravityInstruction} onDraft={setAntigravityDraft} onEdit={() => { antigravityDirty.current = true; }} onRefresh={() => void refreshAntigravity()} onConnect={() => void connectAntigravity()} onDisconnect={() => void disconnectAntigravity()} onSave={(event) => void saveAntigravitySettings(event)} onSubmit={(event) => void submitAntigravityTask(event)} onCancel={(sessionId) => void cancelAntigravityTask(sessionId)} />
+
             <section className="panel project-panel"><PanelHeader icon={<FolderGit2 size={16} />} title="Project context" action={activeProject ? <span className="project-active-label"><span className="status-dot online" />ACTIVE</span> : null} />{activeProject ? <><div className="project-context"><div className="context-name"><span className="project-icon large"><Code2 size={19} /></span><div><strong>{activeProject.name}</strong><span>{activeProject.directory}</span></div></div><div className="project-meta"><div><span>Last opened</span><strong>{activeProject.lastOpenedAt ? new Date(activeProject.lastOpenedAt).toLocaleString() : 'First session'}</strong></div><div><span>Git branch</span><strong className="branch-value"><GitBranch size={13} />{git?.branch ?? 'Not checked'}</strong></div></div></div><div className="project-actions"><button className="button button-secondary" onClick={() => void checkGit()} disabled={busy === 'git-status'}><RefreshCw size={14} />Check Git</button><button className="button button-secondary" onClick={() => void showDiff()}><FileCode2 size={14} />View diff</button><button className="button button-secondary" onClick={() => void startWatching()}><Activity size={14} />Watch files</button></div>{diff && <pre className="diff-output">{diff}</pre>}</> : <div className="empty-state project-empty"><FolderGit2 size={21} /><strong>No active project</strong><span>Choose a folder to enable Git and filesystem monitoring.</span><button className="text-button" onClick={() => setSection('projects')}>Open project manager <span>→</span></button></div>}</section>
 
             <section className="panel task-panel"><PanelHeader icon={<Check size={16} />} title="Project tasks" action={<span className="count-label">{activeTasks.length} tracked</span>} />{activeProject ? <form className="task-create-form" onSubmit={(event) => void createTask(event)}><label htmlFor="task-title">New task</label><input id="task-title" value={taskTitle} onChange={(event) => setTaskTitle(event.target.value)} placeholder="Describe a task to track" required /><button className="button button-secondary" type="submit" disabled={busy === 'create-task'}><Plus size={13} />Create task</button></form> : <div className="empty-activity"><span>Select a project before creating tasks.</span></div>}{activeProject && activeTasks.length === 0 && <div className="empty-activity">No tasks have been created for this workspace.</div>}{activeProject && activeTasks.slice(0, 5).map((task) => <div className="task-row" key={task.id}><span className={`task-state ${task.status}`}>{task.status.replaceAll('_', ' ')}</span><strong>{task.title}</strong><select aria-label={`Update status for ${task.title}`} value={task.status} onChange={(event) => void updateTaskStatus(task.id, event.target.value)} disabled={Boolean(task.assigned_agent_id) || taskTransitions[task.status as TaskStatus]?.length === 0}>{[task.status, ...(taskTransitions[task.status as TaskStatus] ?? [])].map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}</select></div>)}</section>
@@ -483,7 +540,9 @@ export function App() {
 
         {section === 'projects' && <div className="section-layout"><section className="panel form-panel"><PanelHeader icon={<FolderPlus size={16} />} title="Add a project" /><p className="panel-description">Register an existing folder or create a new directory. Removing an entry never deletes its files.</p><form className="project-form" onSubmit={(event) => void addProject(event)}><label htmlFor="project-directory">Project directory</label><input id="project-directory" value={directory} onChange={(event) => setDirectory(event.target.value)} placeholder="C:\\Users\\you\\source\\my-project" required /><div className="form-hint">Use an absolute path to a directory on this computer.</div><label htmlFor="project-name">Display name <span className="optional-label">Optional</span></label><input id="project-name" value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="Inferred from folder name" /><label className="checkbox-row"><input type="checkbox" checked={createDirectory} onChange={(event) => setCreateDirectory(event.target.checked)} /><span>Create this directory if it does not exist</span></label><button className="button button-primary" type="submit" disabled={busy === 'add-project'}><Plus size={15} />{busy === 'add-project' ? 'Adding project' : 'Add project'}</button></form></section><section className="panel registered-panel"><PanelHeader icon={<FolderGit2 size={16} />} title="Registered projects" action={<span className="count-label">{projects.length} total</span>} />{projects.length === 0 ? <div className="empty-state"><FolderGit2 size={22} /><strong>No projects registered</strong><span>Add a folder to create your first workspace entry.</span></div> : <div className="project-list">{projects.map((project) => <div className={`project-row ${project.isActive ? 'is-active' : ''}`} key={project.id}><span className="project-icon"><Code2 size={16} /></span><div className="project-row-copy"><strong>{project.name}{project.isActive && <span className="active-tag">ACTIVE</span>}</strong><span title={project.directory}>{project.directory}</span><small>{project.lastOpenedAt ? `Opened ${new Date(project.lastOpenedAt).toLocaleString()}` : 'Not opened yet'}</small></div><div className="project-row-actions">{!project.isActive && <button className="button button-secondary" onClick={() => void selectProject(project.id)} disabled={busy === 'select-project'}>Select</button>}<button className="icon-button danger-icon" onClick={() => void removeProject(project)} aria-label={`Remove ${project.name} from DualForge`} title="Remove from DualForge"><Trash2 size={15} /></button></div></div>)}</div>}</section></div>}
 
-        {section === 'agents' && <section className="panel full-panel"><PanelHeader icon={<Bot size={16} />} title="Registered integrations" action={<button className="button button-secondary" onClick={() => void load()}><RefreshCw size={14} />Rediscover</button>} /><p className="panel-description">Detection only confirms an executable or built-in adapter exists. It does not imply a controllable connection.</p><form className="manual-agent-form" onSubmit={(event) => void registerAgent(event)}><label htmlFor="agent-name">Agent name</label><input id="agent-name" value={manualAgent.name} onChange={(event) => setManualAgent({ ...manualAgent, name: event.target.value })} placeholder="Agent display name" required /><label htmlFor="agent-id">Agent ID</label><input id="agent-id" value={manualAgent.id} onChange={(event) => setManualAgent({ ...manualAgent, id: event.target.value })} placeholder="agent-id" required /><label htmlFor="agent-command">Command name</label><input id="agent-command" value={manualAgent.command} onChange={(event) => setManualAgent({ ...manualAgent, command: event.target.value })} placeholder="agent-cli" required /><button className="button button-secondary" type="submit" disabled={busy === 'register-agent'}><Plus size={14} />Register metadata</button><span>Registration never launches a process.</span></form><div className="agent-detail-list">{agents.map((agent) => <article className="agent-detail" key={agent.id}><div className="agent-detail-title"><div className="agent-logo"><Bot size={18} /></div><div><strong>{agent.name}</strong><span>{agent.integrationType === 'mock' ? 'Mock adapter · test harness' : `${agent.integrationType} integration`}</span></div><StateTag state={agent.detectionState} /><StateTag state={agent.connectionStatus} /><StateTag state={agent.supportLevel} /></div><div className="agent-detail-meta"><div><span>Executable</span><code>{agent.executablePath ?? 'Not applicable'}</code></div>{agent.id === 'codex' && <div><span>Version / readiness</span><code>{agent.version ?? 'Version unavailable'} · {agent.integrationDetails ?? 'Authentication unknown'}</code></div>}<div><span>Capabilities</span><div className="capability-list">{agent.capabilities.length ? agent.capabilities.map((capability) => <span key={capability}>{capability}</span>) : 'None reported'}</div></div></div><div className="agent-detail-actions">{agent.id === 'codex' ? agent.connectionStatus === 'connected' ? <button className="button button-secondary" onClick={() => void agentAction(agent, 'disconnect')}>Disconnect Codex</button> : <button className="button button-primary" onClick={() => void agentAction(agent, 'connect')} disabled={!agent.available}>Connect Codex</button> : agent.integrationType === 'mock' && agent.connectionStatus === 'connected' ? <button className="button button-secondary" onClick={() => void agentAction(agent, 'disconnect')}>Disconnect</button> : agent.integrationType === 'mock' ? <button className="button button-primary" onClick={() => void agentAction(agent, 'connect')}>Connect mock adapter</button> : <span className="limited-note">Detected only · no adapter</span>}{agent.integrationType === 'mock' && agent.connectionStatus === 'connected' && <button className="button button-secondary" onClick={() => void agentAction(agent, 'start')} disabled={!activeProject}>Start session</button>}</div></article>)}</div><div className="integration-notice"><CircleHelp size={15} /><span>OpenCode has a dedicated process and task panel. Freebuff is currently discovery-only because its official CLI is interactive.</span></div></section>}
+        {section === 'agents' && <section className="panel full-panel"><PanelHeader icon={<Bot size={16} />} title="Registered integrations" action={<button className="button button-secondary" onClick={() => void load()}><RefreshCw size={14} />Rediscover</button>} /><p className="panel-description">Detection only confirms an executable or built-in adapter exists. It does not imply a controllable connection.</p><form className="manual-agent-form" onSubmit={(event) => void registerAgent(event)}><label htmlFor="agent-name">Agent name</label><input id="agent-name" value={manualAgent.name} onChange={(event) => setManualAgent({ ...manualAgent, name: event.target.value })} placeholder="Agent display name" required /><label htmlFor="agent-id">Agent ID</label><input id="agent-id" value={manualAgent.id} onChange={(event) => setManualAgent({ ...manualAgent, id: event.target.value })} placeholder="agent-id" required /><label htmlFor="agent-command">Command name</label><input id="agent-command" value={manualAgent.command} onChange={(event) => setManualAgent({ ...manualAgent, command: event.target.value })} placeholder="agent-cli" required /><button className="button button-secondary" type="submit" disabled={busy === 'register-agent'}><Plus size={14} />Register metadata</button><span>Registration never launches a process.</span></form><div className="agent-detail-list">{agents.map((agent) => <article className="agent-detail" key={agent.id}><div className="agent-detail-title"><div className="agent-logo"><Bot size={18} /></div><div><strong>{agent.name}</strong><span>{agent.integrationType === 'mock' ? 'Mock adapter · test harness' : `${agent.integrationType} integration`}</span></div><StateTag state={agent.detectionState} /><StateTag state={agent.connectionStatus} /><StateTag state={agent.supportLevel} /></div><div className="agent-detail-meta"><div><span>Executable</span><code>{agent.executablePath ?? 'Not applicable'}</code></div>{(agent.id === 'codex' || agent.id === 'antigravity') && <div><span>Version / readiness</span><code>{agent.version ?? 'Version unavailable'} · {agent.integrationDetails ?? 'Authentication unknown'}</code></div>}<div><span>Capabilities</span><div className="capability-list">{agent.capabilities.length ? agent.capabilities.map((capability) => <span key={capability}>{capability}</span>) : 'None reported'}</div></div></div><div className="agent-detail-actions">{agent.id === 'codex' ? agent.connectionStatus === 'connected' ? <button className="button button-secondary" onClick={() => void agentAction(agent, 'disconnect')}>Disconnect Codex</button> : <button className="button button-primary" onClick={() => void agentAction(agent, 'connect')} disabled={!agent.available}>Connect Codex</button> : agent.id === 'antigravity' ? agent.connectionStatus === 'connected' ? <button className="button button-secondary" onClick={() => void agentAction(agent, 'disconnect')}>Disconnect Antigravity</button> : <button className="button button-primary" onClick={() => void agentAction(agent, 'connect')} disabled={!agent.available}>Connect Antigravity</button> : agent.integrationType === 'mock' && agent.connectionStatus === 'connected' ? <button className="button button-secondary" onClick={() => void agentAction(agent, 'disconnect')}>Disconnect</button> : agent.integrationType === 'mock' ? <button className="button button-primary" onClick={() => void agentAction(agent, 'connect')}>Connect mock adapter</button> : <span className="limited-note">Detected only · no adapter</span>}{agent.integrationType === 'mock' && agent.connectionStatus === 'connected' && <button className="button button-secondary" onClick={() => void agentAction(agent, 'start')} disabled={!activeProject}>Start session</button>}</div></article>)}</div><div className="integration-notice"><CircleHelp size={15} /><span>OpenCode has a dedicated process and task panel. Freebuff is currently discovery-only because its official CLI is interactive.</span></div></section>}
+
+        {section === 'agents' && <AntigravityPanel status={antigravity} instruction={antigravityInstruction} draft={antigravityDraft} busy={busy} events={events} onInstruction={setAntigravityInstruction} onDraft={setAntigravityDraft} onEdit={() => { antigravityDirty.current = true; }} onRefresh={() => void refreshAntigravity()} onConnect={() => void connectAntigravity()} onDisconnect={() => void disconnectAntigravity()} onSave={(event) => void saveAntigravitySettings(event)} onSubmit={(event) => void submitAntigravityTask(event)} onCancel={(sessionId) => void cancelAntigravityTask(sessionId)} />}
 
         {section === 'agents' && freebuff && <section className="panel full-panel freebuff-panel"><PanelHeader icon={<Bot size={16} />} title="Freebuff integration" action={<span className="connection-badge muted"><span className="status-dot" />LIMITED</span>} /><p className="panel-description">Discovery is supported. Programmatic control is unavailable through Freebuff’s documented CLI.</p><div className="freebuff-status-grid"><div><span>Installation</span><strong>{freebuff.detectionState === 'detected' ? 'Detected' : 'Not installed'}</strong></div><div><span>Version</span><strong>{freebuff.version ?? 'Not available through documented interface'}</strong></div><div><span>Connection</span><strong>Disconnected · no process launched</strong></div><div><span>Active project</span><strong>{activeProject?.name ?? 'None selected'}</strong></div><div><span>Current session</span><strong>Unavailable · session control unsupported</strong></div><div><span>Task status</span><strong>{coordination.tasks.find((task) => task.assignedAgentId === 'freebuff')?.status ?? 'No Freebuff task dispatched'}</strong></div><div><span>Last activity</span><strong>{events.find((event) => (event.payload as Record<string, unknown>).agentId === 'freebuff')?.timestamp ?? 'No Freebuff activity'}</strong></div></div><div className="capability-summary"><div><strong>Supported actions</strong><span>{freebuff.supportedActions.join(', ')}</span></div><div><strong>Unavailable operations</strong><span>{freebuff.unsupportedOperations.join(', ')}</span></div></div><div className="integration-notice"><CircleHelp size={15} /><span>{freebuff.explanation} {freebuff.detectionState === 'detected' && freebuff.executablePath ? `Executable: ${freebuff.executablePath}` : 'Install with npm install -g freebuff, then refresh to check detection.'}</span></div></section>}
 
@@ -525,9 +584,10 @@ export function App() {
             {!activeProject ? <div className="empty-activity">Select a project before starting an autonomous run.</div> : <form className="supervisor-form" onSubmit={(event) => void startSupervisorRun(event)}>
               <label htmlFor="supervisor-objective">High-level request</label>
               <textarea id="supervisor-objective" value={objective} onChange={(event) => setObjective(event.target.value)} rows={4} maxLength={10000} required placeholder="Describe the feature or change you want implemented." />
-              <div className="supervisor-form-row"><div><label htmlFor="supervisor-mode">Autonomy mode</label><select id="supervisor-mode" value={runMode} onChange={(event) => setRunMode(event.target.value as SupervisorMode)}><option value="semi-autonomous">Semi-autonomous (recommended)</option><option value="manual">Manual (approve every step)</option><option value="autonomous">Autonomous</option></select></div><div className="form-hint">Project: <code>{activeProject.name}</code><br />Model: {settings.model} · concurrency: {supervisorStatus?.limits.maxConcurrency ?? 2}</div></div>
+              <div className="supervisor-form-row"><div><label htmlFor="supervisor-mode">Autonomy mode</label><select id="supervisor-mode" value={runMode} onChange={(event) => setRunMode(event.target.value as SupervisorMode)}><option value="semi-autonomous">Semi-autonomous (recommended)</option><option value="manual">Manual (approve every step)</option><option value="autonomous">Autonomous</option></select></div><div className="form-hint">Project: <code>{activeProject.name}</code><br />Model: {settings.model} · {assignableAgents.length} ready agent(s)</div></div>
+              <div className="supervisor-form-row supervisor-policy-row"><div><label htmlFor="collaboration-policy">Collaboration policy</label><select id="collaboration-policy" value={collaborationPolicy} onChange={(event) => setCollaborationPolicy(event.target.value as CollaborationPolicy)}><option value="ALL_AVAILABLE">All available agents</option><option value="BALANCED">Balanced workload</option><option value="SINGLE_AGENT">Single agent</option></select></div><div><label htmlFor="supervisor-concurrency">Maximum concurrency</label><select id="supervisor-concurrency" value={maxConcurrency} onChange={(event) => setMaxConcurrency(Number(event.target.value))}>{Array.from({ length: Math.max(1, supervisorStatus?.limits.maxConcurrency ?? coordination.maxConcurrency ?? 2) }, (_, index) => index + 1).map((limit) => <option value={limit} key={limit}>{limit}{limit === 1 ? ' · sequential' : ''}</option>)}</select></div>{collaborationPolicy === 'SINGLE_AGENT' && <div><label htmlFor="single-agent">Coding agent</label><select id="single-agent" value={selectedAgentId} onChange={(event) => setSelectedAgentId(event.target.value)} required><option value="">Select a ready agent</option>{assignableAgents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></div>}</div>
               {runMode === 'autonomous' && <label className="checkbox-row"><input type="checkbox" checked={autonomousApproved} onChange={(event) => setAutonomousApproved(event.target.checked)} /><span>I explicitly authorize unattended planning, delegation and integration inside this project only.</span></label>}
-              <button className="button button-primary" type="submit" disabled={!objective.trim() || (runMode === 'autonomous' && !autonomousApproved) || supervisorStatus?.emergencyStopped || busy === 'supervisor-run-start'}>{busy === 'supervisor-run-start' ? 'Planning' : 'Start supervisor run'}</button>
+              <button className="button button-primary" type="submit" disabled={!objective.trim() || !assignableAgents.length || (collaborationPolicy === 'SINGLE_AGENT' && !selectedAgentId) || (runMode === 'autonomous' && !autonomousApproved) || supervisorStatus?.emergencyStopped || busy === 'supervisor-run-start'}>{busy === 'supervisor-run-start' ? 'Planning' : 'Start supervisor run'}</button>
             </form>}
             <div className="supervisor-controls"><button className="button button-secondary" onClick={() => void changeEmergencyStop(true)} disabled={supervisorStatus?.emergencyStopped || busy === 'emergency-stop'}>Emergency stop</button><button className="button button-secondary" onClick={() => void changeEmergencyStop(false)} disabled={!supervisorStatus?.emergencyStopped || busy === 'emergency-clear'}>Clear stop</button>{supervisorStatus && <span className="form-hint">Limits: {supervisorStatus.limits.maxCorrections} corrections · {supervisorStatus.limits.maxReassignments} reassignments · {supervisorStatus.limits.maxRetries} retries · {Math.round((supervisorStatus.limits.runTimeoutMs ?? 1800000) / 60000)} min timeout</span>}</div>
           </section>
@@ -535,6 +595,8 @@ export function App() {
           {runDetail && <section className="panel supervisor-detail"><PanelHeader icon={<Activity size={16} />} title={`Run ${runDetail.id.slice(0, 8)}`} action={<span className={`state-tag ${runDetail.state.toLowerCase()}`}>{runDetail.state.replaceAll('_', ' ')}</span>} />
             <div className="supervisor-detail-actions"><button className="button button-primary" onClick={() => void actOnRun(runDetail.id, 'approve')} disabled={runDetail.state !== 'AWAITING_APPROVAL' || busy.startsWith('run-approve')}>Approve step</button><button className="button button-secondary" onClick={() => void actOnRun(runDetail.id, 'pause')} disabled={['COMPLETED', 'FAILED', 'CANCELLED', 'PAUSED'].includes(runDetail.state)}>Pause</button><button className="button button-secondary" onClick={() => void actOnRun(runDetail.id, 'resume')} disabled={runDetail.state !== 'PAUSED'}>Resume</button><button className="button button-danger" onClick={() => void actOnRun(runDetail.id, 'cancel')} disabled={['COMPLETED', 'FAILED', 'CANCELLED'].includes(runDetail.state)}>Cancel</button></div>
             {runDetail.error && <div className="opencode-error">{runDetail.error}</div>}
+            <div className="supervisor-record"><strong>Collaboration: {runDetail.collaborationPolicy} · concurrency {runDetail.maxConcurrency}</strong><span>Eligible: {runDetail.eligibleAgents?.join(', ') || 'none'} · participated: {Array.isArray(runDetail.report?.participatingAgents) ? (runDetail.report?.participatingAgents as string[]).join(', ') : 'pending'}</span>{runDetail.excludedAgents?.map((item, index) => <small key={`excluded-${index}`}>Excluded {item.id ?? 'parallel execution'}: {item.reason}</small>)}</div>
+            <div className="supervisor-agent-grid">{runDetail.eligibleAgents?.map((agentId) => { const descriptor = agents.find((agent) => agent.id === agentId); const assigned = runDetail.executionTasks?.filter((task) => task.assigned_agent_id === agentId) ?? []; return <div className="supervisor-agent-card" key={agentId}><strong>{descriptor?.name ?? agentId}</strong><span>{descriptor?.available && descriptor.supportLevel === 'supported' ? 'Ready' : 'Unavailable'} · {assigned.length} run task(s)</span><small>{assigned.filter((task) => ['running', 'in_progress'].includes(task.status)).length} active · {assigned.filter((task) => task.status === 'completed').length} completed · {assigned.filter((task) => ['queued', 'waiting'].includes(task.status)).length} pending</small></div>; })}</div>
             <div className="supervisor-grid">
               <div><h3>Plan ({runDetail.plan.length})</h3>{runDetail.plan.length === 0 ? <div className="empty-activity">No plan was generated.</div> : runDetail.plan.map((task, index) => <div className="supervisor-plan-task" key={index}><strong>{index + 1}. {task.title}</strong><span>{task.description}</span><small>Agent: {task.agentId} · depends on: {task.dependencies.length ? task.dependencies.join(', ') : 'none'} · review: {task.reviewRequired ? 'yes' : 'no'}</small><small>Acceptance: {task.acceptanceCriteria}</small></div>)}</div>
               <div><h3>Decisions</h3>{runDetail.decisions?.length ? runDetail.decisions.map((decision, index) => <div className="supervisor-record" key={index}><strong>{String(decision.action)} {Number(decision.accepted) === 1 ? '✓' : '✕'}</strong><span>{String(decision.summary)}</span><small>{String(decision.timestamp)}</small></div>) : <div className="empty-activity">No decisions recorded.</div>}</div>
@@ -604,6 +666,66 @@ function OpenCodePanel({ status, instruction, history, busy, onInstruction, onRe
   </section>;
 }
 
+function AntigravityPanel({ status, instruction, draft, busy, events,   onInstruction, onDraft, onEdit, onRefresh, onConnect, onDisconnect, onSave, onSubmit, onCancel }: {
+  status: AntigravityStatus | null;
+  instruction: string;
+  draft: { model: string; timeoutMs: number; enabled: boolean };
+  busy: string;
+  events: AppEvent[];
+  onInstruction: (value: string) => void;
+  onDraft: (value: { model: string; timeoutMs: number; enabled: boolean }) => void;
+  onEdit: () => void;
+  onRefresh: () => void;
+  onConnect: () => void;
+  onDisconnect: () => void;
+  onSave: (event: React.FormEvent) => void;
+  onSubmit: (event: React.FormEvent) => void;
+  onCancel: (sessionId: string) => void;
+}) {
+  const connected = status?.connectionStatus === 'connected';
+  const running = Boolean(status?.currentTask) || (status?.activeTaskCount ?? 0) > 0;
+  const state = !status ? 'Checking' : !status.installed ? 'Not installed' : !status.enabled ? 'Disabled' : connected ? running ? 'Running' : 'Connected' : status.authenticated ? 'Detected · disconnected' : 'Authentication required';
+  const activity = events.filter((event) => (event.payload as Record<string, unknown>).agentId === 'antigravity').slice(0, 4);
+  return <section className="panel opencode-panel">
+    <PanelHeader icon={<Bot size={16} />} title="Antigravity CLI" action={<button className="icon-button" onClick={onRefresh} aria-label="Refresh Antigravity status"><RefreshCw size={14} /></button>} />
+    <div className="opencode-summary">
+      <span className={`opencode-state ${running ? 'state-running' : connected ? 'state-connected' : ''}`}><span className={`status-dot ${connected ? 'online' : ''}`} />{state}</span>
+      <span className="opencode-version">{status?.version ? `v${status.version}` : 'Version unknown'}</span>
+    </div>
+    <div className="opencode-details">
+      <div><span>Executable</span><code title={status?.executablePath ?? ''}>{status?.executablePath ?? 'Not found'}</code></div>
+      <div><span>Authentication</span><strong>{status?.authenticated ? 'Ready' : status?.installed ? 'Required · run agy once to sign in' : 'Not checked'}</strong></div>
+      <div><span>Selected model</span><strong>{status?.model ?? 'Not configured'}</strong></div>
+      <div><span>Capabilities</span><strong>{status?.capabilities.supported.join(', ') || 'None'}</strong></div>
+      <div><span>Active project</span><strong>{status?.activeProject?.name ?? 'No project selected'}</strong></div>
+      <div><span>Current task</span><strong>{status?.currentTask?.title ?? 'None'}</strong></div>
+      <div><span>Active tasks</span><strong>{status?.activeTaskCount ?? 0}</strong></div>
+      <div><span>Last activity</span><strong>{status?.lastActivityAt ? formatTime(status.lastActivityAt) : 'No activity'}</strong></div>
+    </div>
+    {status?.error && <div className="opencode-error" role="status">{status.error}</div>}
+    <div className="opencode-controls">
+      {!connected ? <button className="button button-primary" onClick={onConnect} disabled={!status?.installed || !status.enabled || busy === 'antigravity-connect'}><Wifi size={14} />{busy === 'antigravity-connect' ? 'Connecting' : 'Connect Antigravity'}</button> : <button className="button button-secondary" onClick={onDisconnect} disabled={busy === 'antigravity-disconnect'}><WifiOff size={14} />Disconnect</button>}
+      {running && status?.currentTask?.session_id && <button className="button button-danger" onClick={() => onCancel(status.currentTask!.session_id!)} disabled={busy === 'antigravity-cancel'}><X size={14} />Stop task</button>}
+    </div>
+    <form className="opencode-task-form" onSubmit={onSave}>
+      <label htmlFor="antigravity-model">Model</label>
+      <select id="antigravity-model" value={draft.model} onChange={(event) => { onEdit(); onDraft({ ...draft, model: event.target.value }); }} disabled={(status?.models.length ?? 0) === 0}>
+        {(status?.models.length ?? 0) === 0 ? <option value={draft.model}>{draft.model || 'No models reported'}</option> : status!.models.map((model) => <option key={model} value={model}>{model}</option>)}
+      </select>
+      <label htmlFor="antigravity-timeout">Task timeout (seconds)</label>
+      <input id="antigravity-timeout" type="number" min={1} max={21600} value={Math.round(draft.timeoutMs / 1000)} onChange={(event) => { onEdit(); onDraft({ ...draft, timeoutMs: Math.max(1, Number(event.target.value) || 1) * 1000 }); }} />
+      <label className="checkbox-row"><input type="checkbox" checked={draft.enabled} onChange={(event) => { onEdit(); onDraft({ ...draft, enabled: event.target.checked }); }} /><span>Enable Antigravity tasks</span></label>
+      <button className="button button-secondary" type="submit" disabled={busy === 'antigravity-settings'}><Settings2 size={14} />Save configuration</button>
+    </form>
+    <form className="opencode-task-form" onSubmit={onSubmit}>
+      <label htmlFor="antigravity-instruction">Send a task to Antigravity</label>
+      <textarea id="antigravity-instruction" value={instruction} onChange={(event) => onInstruction(event.target.value)} maxLength={20000} rows={3} placeholder={status?.activeProject ? `Ask Antigravity to work in ${status.activeProject.name}` : 'Select a project before submitting a task'} required disabled={!status?.activeProject || !connected || !status.enabled || running} />
+      <button className="button button-primary" type="submit" disabled={!status?.activeProject || !connected || !status.enabled || running || busy === 'antigravity-task' || !instruction.trim()}><MessageSquareText size={14} />{busy === 'antigravity-task' ? 'Submitting task' : running ? 'Task running' : 'Submit task'}</button>
+    </form>
+    <div className="opencode-output" aria-live="polite"><div className="output-heading"><TerminalSquare size={13} />Live activity</div>{activity.length ? activity.map((event) => <pre key={event.id}>{String((event.payload as Record<string, unknown>).output ?? (event.payload as Record<string, unknown>).message ?? event.type)}</pre>) : <p>Antigravity events will appear here when a task runs.</p>}</div>
+  </section>;
+}
+
 function Metric({ icon, label, value, detail, tone }: { icon: React.ReactNode; label: string; value: string; detail: string; tone: string }) {
   return <div className="metric"><div className={`metric-icon ${tone}`}>{icon}</div><div className="metric-label">{label}</div><strong className="metric-value" title={value}>{value}</strong><span className="metric-detail">{detail}</span></div>;
 }
@@ -614,7 +736,7 @@ function PanelHeader({ icon, title, action }: { icon: React.ReactNode; title: st
 
 function AgentRow({ agent, busy, onAction }: { agent: AgentDescriptor; busy: string; onAction: (action: 'connect' | 'disconnect' | 'start') => void }) {
   const mock = agent.integrationType === 'mock';
-  return <div className="agent-table-row"><div className="agent-name-cell"><span className="agent-logo small"><Bot size={15} /></span><span><strong>{agent.name}</strong><small>{agent.integrationType === 'mock' ? 'Mock · built in' : agent.integrationType}</small></span></div><div><span className={`table-status ${agent.detectionState === 'detected' ? 'detected' : ''}`}><span className="status-dot" />{agent.detectionState}</span></div><div><span className={`support-status ${agent.supportLevel}`}>{agent.supportLevel}</span></div><div className="capability-cell">{agent.capabilities.length ? agent.capabilities.slice(0, 2).join(', ') : 'None'}</div><div>{mock ? agent.connectionStatus === 'connected' ? <button className="mini-button" onClick={() => onAction('disconnect')}>Disconnect</button> : <button className="mini-button" onClick={() => onAction('connect')} disabled={busy === `${agent.id}-connect`}>{busy === `${agent.id}-connect` ? 'Connecting' : 'Connect'}</button> : <span className="limited-note">{agent.id === 'opencode' ? 'OpenCode panel' : agent.supportLevel === 'limited' ? 'Limited' : 'Detection only'}</span>}</div></div>;
+  return <div className="agent-table-row"><div className="agent-name-cell"><span className="agent-logo small"><Bot size={15} /></span><span><strong>{agent.name}</strong><small>{agent.integrationType === 'mock' ? 'Mock · built in' : agent.integrationType}</small></span></div><div><span className={`table-status ${agent.detectionState === 'detected' ? 'detected' : ''}`}><span className="status-dot" />{agent.detectionState}</span></div><div><span className={`support-status ${agent.supportLevel}`}>{agent.supportLevel}</span></div><div className="capability-cell">{agent.capabilities.length ? agent.capabilities.slice(0, 2).join(', ') : 'None'}</div><div>{mock || agent.id === 'antigravity' ? agent.connectionStatus === 'connected' ? <button className="mini-button" onClick={() => onAction('disconnect')}>Disconnect</button> : <button className="mini-button" onClick={() => onAction('connect')} disabled={!agent.available || busy === `${agent.id}-connect`}>{busy === `${agent.id}-connect` ? 'Connecting' : 'Connect'}</button> : <span className="limited-note">{agent.id === 'opencode' ? 'OpenCode panel' : agent.supportLevel === 'limited' ? 'Limited' : 'Detection only'}</span>}</div></div>;
 }
 
 function StateTag({ state }: { state: string }) {

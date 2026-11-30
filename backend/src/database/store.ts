@@ -116,6 +116,23 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 10,
+    apply: (database) => {
+      const addColumns = (table: string, definitions: Array<[string, string]>) => {
+        const columns = database.exec(`PRAGMA table_info(${table})`).flatMap((result) => result.values.map((column) => String(column[1])));
+        for (const [name, definition] of definitions) if (!columns.includes(name)) database.run(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+      };
+      addColumns('supervisor_runs', [
+        ['collaboration_policy', "TEXT NOT NULL DEFAULT 'ALL_AVAILABLE'"],
+        ['max_concurrency', 'INTEGER NOT NULL DEFAULT 2'],
+        ['selected_agent_id', 'TEXT'], ['eligible_agents', "TEXT NOT NULL DEFAULT '[]'"],
+        ['excluded_agents', "TEXT NOT NULL DEFAULT '[]'"],
+      ]);
+      addColumns('tasks', [['coordination_group', 'TEXT'], ['group_concurrency', 'INTEGER']]);
+      database.run('CREATE INDEX IF NOT EXISTS idx_tasks_coordination_group ON tasks(coordination_group,status)');
+    },
+  },
 ];
 
 type SqlValue = string | number | null | Uint8Array;

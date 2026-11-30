@@ -13,6 +13,8 @@ export interface AssignTaskInput {
   priority?: number;
   executionMode?: ExecutionMode;
   idempotencyKey?: string;
+  coordinationGroup?: string;
+  groupConcurrency?: number;
 }
 
 export interface TaskDispatchResult { sessionId: string; workspaceRef: string; strategy?: string; }
@@ -24,6 +26,7 @@ interface TaskRow extends Record<string, unknown> {
   assigned_agent_id: string | null; session_id: string | null; dependencies: string;
   priority: number; execution_mode: ExecutionMode; started_at: string | null; completed_at: string | null;
   error: string | null; result_summary: string | null; workspace_ref: string | null; created_at: string; updated_at: string;
+  coordination_group?: string | null; group_concurrency?: number | null;
 }
 
 const terminal = new Set<TaskStatus>(['completed', 'failed', 'cancelled']);
@@ -44,7 +47,7 @@ export class TaskCoordinator {
     maxConcurrency = 1,
     private readonly canIsolateProject: (directory: string) => Promise<boolean> = async () => false,
   ) {
-    this.maxConcurrency = Number.isFinite(maxConcurrency) ? Math.max(1, Math.min(4, Math.trunc(maxConcurrency))) : 1;
+    this.maxConcurrency = Number.isFinite(maxConcurrency) ? Math.max(1, Math.min(3, Math.trunc(maxConcurrency))) : 1;
     this.events.subscribe('TASK_UPDATED', (event) => {
       if (terminal.has(event.payload.status)) {
         const update = this.onTerminal(event.payload.taskId).catch((error) => console.error('Task coordination update failed', error));
@@ -98,7 +101,9 @@ export class TaskCoordinator {
     try {
       task = await this.tasks.create(input.projectId, title, description, idempotencyKey);
       const now = new Date().toISOString();
-      await this.store.run('UPDATE tasks SET assigned_agent_id=?,dependencies=?,priority=?,execution_mode=? WHERE id=?', [agentId, JSON.stringify(dependencies), priority, mode, task.id]);
+      const group = input.coordinationGroup?.trim().slice(0, 80) || null;
+      const groupConcurrency = Number.isInteger(input.groupConcurrency) ? Math.max(1, Math.min(this.maxConcurrency, Number(input.groupConcurrency))) : null;
+      await this.store.run('UPDATE tasks SET assigned_agent_id=?,dependencies=?,priority=?,execution_mode=?,coordination_group=?,group_concurrency=? WHERE id=?', [agentId, JSON.stringify(dependencies), priority, mode, group, groupConcurrency, task.id]);
       await this.store.run('INSERT INTO task_assignments (id,task_id,project_id,agent_id,status,assigned_at,updated_at) VALUES (?,?,?,?,?,?,?)', [randomUUID(), task.id, input.projectId, agentId, 'assigned', now, now]);
       for (const dependencyId of dependencies) await this.store.run('INSERT INTO task_dependencies (task_id,depends_on_task_id,created_at) VALUES (?,?,?)', [task.id, dependencyId, now]);
       await this.events.emit('TASK_ASSIGNED', { taskId: task.id, agentId });
@@ -195,7 +200,7 @@ export class TaskCoordinator {
   async recoverInterruptedTasks(): Promise<number> {
     const interrupted = this.store.all<TaskRow>("SELECT * FROM tasks WHERE status IN ('running','in_progress')");
     for (const row of interrupted) {
-      const processId = row.assigned_agent_id === 'codex' ? `codex-task:${row.id}` : null;
+      const processId = row.assigned_agent_id === 'codex' ? `codex-task:${row.id}` : row.assigned_agent_id === 'antigravity' ? `antigravity-task:${row.id}` : null;
       const ownedProcess = processId ? this.store.all<{ pid: number | null }>('SELECT pid FROM agent_processes WHERE id=?', [processId])[0] : undefined;
       const processSurvives = Boolean(ownedProcess?.pid && isProcessAlive(ownedProcess.pid));
       const reason = `Backend restarted while this task was running${processSurvives ? ' and its recorded agent process may still be alive' : ''}. Review process identity, session, and file changes before creating a replacement task.`;
@@ -224,6 +229,11 @@ export class TaskCoordinator {
         continue;
       }
       const inFlight = this.store.all<TaskRow>("SELECT * FROM tasks WHERE status IN ('running','in_progress')");
+      if (row.coordination_group) {
+        const groupInFlight = inFlight.filter((task) => task.coordination_group === row.coordination_group);
+        const groupLimit = Math.max(1, Math.min(this.maxConcurrency, Number(row.group_concurrency) || this.maxConcurrency));
+        if (groupInFlight.length >= groupLimit) continue;
+      }
       const sameProject = inFlight.filter((task) => task.project_id === row.project_id);
       if (sameProject.length) {
         const project = this.store.all<{ directory: string }>('SELECT directory FROM projects WHERE id=?', [row.project_id])[0];

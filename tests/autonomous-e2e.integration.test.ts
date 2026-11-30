@@ -14,6 +14,7 @@ let apiToken = '';
 let dataDirectory = '';
 let projectDirectory = '';
 let projectId = '';
+let activeRunId = '';
 let backendPort = 0;
 const shutdownToken = randomUUID();
 const backendRoot = process.cwd();
@@ -73,13 +74,13 @@ async function shutdownBackend(): Promise<void> {
   if (child.exitCode === null) child.kill('SIGKILL');
 }
 
-type Run = { id: string; state: string; plan: Array<{ title: string; agentId: string }>; plan_source: string; report: Record<string, unknown> | null; error: string | null };
+type Run = { id: string; state: string; plan: Array<{ title: string; agentId: string }>; plan_source: string; report: Record<string, unknown> | null; error: string | null; eligibleAgents?: string[]; executionTasks?: Array<{ id: string; status: string; assigned_agent_id: string | null; started_at: string | null; completed_at: string | null }> };
 
 describeE2E('real autonomous Supervisor end-to-end', () => {
   beforeAll(async () => {
     dataDirectory = await mkdtemp(path.join(os.tmpdir(), 'dualforge-e2e-data-'));
     projectDirectory = await mkdtemp(path.join(os.tmpdir(), 'dualforge-e2e-project-'));
-    await writeFile(path.join(projectDirectory, 'README.md'), '# Calculator\n\nA Python calculator project.\n');
+    await writeFile(path.join(projectDirectory, 'README.md'), '# Inventory App\n\nBuild target: a Python inventory management web application with a REST API, SQLite persistence, a responsive frontend, automated tests, and operator documentation.\n');
     await writeFile(path.join(projectDirectory, '.gitignore'), '__pycache__/\n.pytest_cache/\n*.pyc\n');
     await mkdir(path.join(projectDirectory, 'tests'));
     await writeFile(path.join(projectDirectory, 'tests', 'test_smoke.py'), 'def test_baseline():\n    assert True\n');
@@ -91,7 +92,7 @@ describeE2E('real autonomous Supervisor end-to-end', () => {
     child = launchBackend();
     await waitForHealth();
     await bootstrap();
-    const added = await request<{ id: string }>('/projects', { method: 'POST', body: JSON.stringify({ directory: projectDirectory, name: 'Autonomous calculator' }) });
+    const added = await request<{ id: string }>('/projects', { method: 'POST', body: JSON.stringify({ directory: projectDirectory, name: 'Autonomous inventory' }) });
     expect(added.status).toBe(201);
     projectId = added.body.id;
     expect((await request(`/projects/${projectId}/select`, { method: 'POST' })).status).toBe(200);
@@ -101,22 +102,47 @@ describeE2E('real autonomous Supervisor end-to-end', () => {
   }, 120000);
 
   afterAll(async () => {
+    let finalState = '';
+    if (activeRunId && child && child.exitCode === null) {
+      const current = await request<Run>(`/supervisor/runs/${activeRunId}`).catch(() => null);
+      finalState = current?.body.state ?? '';
+      if (current && !['COMPLETED', 'BLOCKED', 'FAILED', 'CANCELLED'].includes(finalState)) {
+        await request(`/supervisor/runs/${activeRunId}/cancel`, { method: 'POST' }).catch(() => undefined);
+        const cancelDeadline = Date.now() + 30000;
+        while (Date.now() < cancelDeadline) {
+          const detail = await request<Run>(`/supervisor/runs/${activeRunId}`).catch(() => null);
+          if (!detail) break;
+          finalState = detail.body.state;
+          if (['COMPLETED', 'BLOCKED', 'FAILED', 'CANCELLED'].includes(finalState)) break;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      }
+    }
     await shutdownBackend();
+    if (activeRunId && finalState !== 'COMPLETED') {
+      console.warn(`Preserved incomplete E2E workspaces for review: ${dataDirectory}`);
+      return;
+    }
     await rm(dataDirectory, { recursive: true, force: true });
     await rm(projectDirectory, { recursive: true, force: true });
   });
 
-  it('executes a real high-level request with Gemma planning, OpenCode work, real tests and persisted history', async () => {
-    const created = await request<Run>('/supervisor/runs', { method: 'POST', body: JSON.stringify({ objective: 'Create a Python calculator module with addition, subtraction, multiplication, division, automated tests, and a README.', mode: 'semi-autonomous' }) });
+  it('executes a real ALL_AVAILABLE three-agent request with Gemma planning, isolated worktrees, reviews and persisted history', async () => {
+    const discovered = await request<Array<{ id: string; supportLevel: string; available: boolean; integrationDetails?: string }>>('/agents');
+    for (const id of ['opencode', 'codex', 'antigravity']) expect(discovered.body.find((agent) => agent.id === id && agent.available && agent.supportLevel === 'supported'), `${id} must be installed, authenticated and task-capable`).toBeTruthy();
+    const created = await request<Run>('/supervisor/runs', { method: 'POST', body: JSON.stringify({ objective: 'Build a Python inventory management web application with a REST API, SQLite database, responsive frontend, automated tests and documentation.', mode: 'semi-autonomous', collaborationPolicy: 'ALL_AVAILABLE', maxConcurrency: 2 }) });
+    activeRunId = created.body.id;
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     expect(created.body.id).toBeTruthy();
     const initial = await request<Run>(`/supervisor/runs/${created.body.id}`);
     expect(initial.body.plan.length).toBeGreaterThan(0);
+    expect(initial.body.eligibleAgents?.sort()).toEqual(['antigravity', 'codex', 'opencode']);
+    expect(new Set(initial.body.plan.map((task) => task.agentId))).toEqual(new Set(initial.body.eligibleAgents));
     expect(['gemma', 'fallback']).toContain(initial.body.plan_source);
     expect(initial.body.state).toBe('AWAITING_APPROVAL');
     expect((await request(`/supervisor/runs/${created.body.id}/approve`, { method: 'POST' })).status).toBe(200);
 
-    const deadline = Date.now() + 10 * 60 * 1000;
+    const deadline = Date.now() + 20 * 60 * 1000;
     let run = initial.body;
     let approvals = 0;
     while (Date.now() < deadline) {
@@ -130,7 +156,7 @@ describeE2E('real autonomous Supervisor end-to-end', () => {
       await new Promise((resolve) => setTimeout(resolve, 2000));
     }
     expect(['COMPLETED', 'BLOCKED', 'FAILED']).toContain(run.state);
-    const detail = await request<{ tasks: Array<Record<string, unknown>>; decisions: Array<{ action: string }>; reviews: Array<{ verdict: string }>; tests: Array<{ passed: number; command: string }>; report: Record<string, unknown> }>(`/supervisor/runs/${created.body.id}`);
+    const detail = await request<{ tasks: Array<Record<string, unknown>>; decisions: Array<{ action: string }>; reviews: Array<{ verdict: string; reviewer_agent_id: string }>; tests: Array<{ passed: number; command: string }>; executionTasks: NonNullable<Run['executionTasks']>; report: Record<string, unknown> }>(`/supervisor/runs/${created.body.id}`);
     expect(detail.body.tasks.length).toBeGreaterThan(0);
     expect(detail.body.decisions.some((decision) => decision.action === 'ASSIGN_TASK')).toBe(true);
     expect(detail.body.decisions.some((decision) => ['REQUEST_TEST', 'REQUEST_REVIEW', 'REQUEST_INTEGRATION', 'WAIT'].includes(decision.action))).toBe(true);
@@ -138,6 +164,11 @@ describeE2E('real autonomous Supervisor end-to-end', () => {
     expect(detail.body.tests[0]?.command).toContain('pytest');
     expect(detail.body.report).toBeTruthy();
     expect(['COMPLETED', 'PARTIAL']).toContain(String(detail.body.report.status));
+    expect(new Set(detail.body.executionTasks?.filter((task) => task.started_at).map((task) => task.assigned_agent_id))).toEqual(new Set(['antigravity', 'codex', 'opencode']));
+    const intervals = (detail.body.executionTasks ?? []).filter((task) => task.started_at && task.completed_at).map((task) => ({ start: Date.parse(task.started_at!), end: Date.parse(task.completed_at!) }));
+    expect(intervals.some((left, index) => intervals.slice(index + 1).some((right) => left.start < right.end && right.start < left.end))).toBe(true);
+    const reviews = detail.body.reviews as Array<{ reviewer_agent_id?: string }>;
+    expect(reviews.some((review) => review.reviewer_agent_id && review.reviewer_agent_id !== 'unavailable')).toBe(true);
     const agents = await request<Array<{ id: string }>>('/agents');
     expect(agents.body.some((agent) => agent.id === 'opencode')).toBe(true);
 
@@ -149,7 +180,7 @@ describeE2E('real autonomous Supervisor end-to-end', () => {
     expect(history.body.some((item) => item.id === created.body.id)).toBe(true);
     const afterRestart = await request<Run>(`/supervisor/runs/${created.body.id}`);
     expect(afterRestart.body.id).toBe(created.body.id);
-  }, 15 * 60 * 1000);
+  }, 25 * 60 * 1000);
 
   it('fails closed when autonomous approval is not granted and when emergency stop is engaged', async () => {
     const unapproved = await request('/supervisor/runs', { method: 'POST', body: JSON.stringify({ objective: 'Do something', mode: 'autonomous' }) });

@@ -1,11 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { homedir } from 'node:os';
+import { access, constants } from 'node:fs/promises';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { AgentDiscoveryService, AgentManager, AgentRegistry, FreebuffAdapter, MockAgentAdapter } from '@dualforge/agent-core';
 import { OpenCodeAdapter, type OpenCodeSessionStatus } from '@dualforge/agent-core/adapters/opencode';
 import { CodexAdapter } from '@dualforge/agent-core/adapters/codex';
+import { AntigravityAdapter } from '@dualforge/agent-core/adapters/antigravity';
 import { TaskService } from './services/task-service.js';
 import { TaskCoordinator } from './services/task-coordinator.js';
 import { GitWorktreeManager } from './services/git-worktree-manager.js';
@@ -31,6 +33,25 @@ const monitors = new Map<string, FilesystemMonitor>();
 const monitorStarts = new Map<string, Promise<void>>();
 const gitWatches = new Map<string, () => void>();
 const configuredAgentPaths = (process.env.AGENT_EXECUTABLE_PATHS ?? '').split(path.delimiter).filter(Boolean);
+type AntigravitySettings = { executablePath: string | null; model: string; timeoutMs: number; enabled: boolean; connected: boolean };
+const defaultAntigravitySettings: AntigravitySettings = { executablePath: null, model: process.env.ANTIGRAVITY_MODEL ?? 'gemini-3.8-flash-low', timeoutMs: 30 * 60 * 1000, enabled: true, connected: false };
+function parseAntigravitySettings(raw: string | undefined): AntigravitySettings {
+  try {
+    const value = JSON.parse(raw ?? '{}') as Record<string, unknown>;
+    const timeoutMs = Number(value.timeoutMs);
+    return {
+      executablePath: typeof value.executablePath === 'string' && value.executablePath.length <= 1000 ? value.executablePath : null,
+      model: typeof value.model === 'string' && /^[a-z0-9][a-z0-9._:/-]{0,99}$/i.test(value.model) ? value.model : defaultAntigravitySettings.model,
+      timeoutMs: Number.isFinite(timeoutMs) && timeoutMs >= 1000 && timeoutMs <= 6 * 60 * 60 * 1000 ? Math.trunc(timeoutMs) : defaultAntigravitySettings.timeoutMs,
+      enabled: value.enabled !== false,
+      connected: value.connected === true,
+    };
+  } catch { return { ...defaultAntigravitySettings }; }
+}
+const antigravitySettings = parseAntigravitySettings(store.all<{ value: string }>("SELECT value FROM workspace_settings WHERE key='antigravity.settings'")[0]?.value);
+async function saveAntigravitySettings(): Promise<void> {
+  await store.run("INSERT INTO workspace_settings (key,value) VALUES ('antigravity.settings',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [JSON.stringify(antigravitySettings)]);
+}
 const savedSupervisorSettings = store.all<Record<string, unknown>>('SELECT endpoint, model FROM supervisor_settings WHERE id=1')[0];
 const supervisor = new OllamaSupervisor({ provider: 'ollama', endpoint: 'http://127.0.0.1:11434', model: 'gemma3:1b' });
 const supervisorContextEngine = new SupervisorContextEngine();
@@ -70,10 +91,14 @@ const taskService = new TaskService(store, bus);
 const worktreeManager = new GitWorktreeManager(path.join(dataDirectory, 'worktrees'));
 
 async function persistAgentDescriptor(agent: AgentDescriptor): Promise<void> {
+  const disabled = agent.id === 'antigravity' && !antigravitySettings.enabled;
+  const supportLevel = disabled ? 'limited' : agent.supportLevel;
+  const available = agent.available && !disabled;
+  const details = disabled ? 'Antigravity integration is disabled in settings.' : agent.integrationDetails ?? null;
   await store.transaction((database) => {
-    database.run('INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,integration_type=excluded.integration_type,detection_state=excluded.detection_state,connection_status=excluded.connection_status,support_level=excluded.support_level,executable_path=excluded.executable_path,capabilities=excluded.capabilities,available=excluded.available,updated_at=excluded.updated_at', [agent.id, agent.name, agent.integrationType, agent.detectionState, agent.connectionStatus, agent.supportLevel, agent.executablePath, JSON.stringify(agent.capabilities), agent.available ? 1 : 0, agent.updatedAt]);
+    database.run('INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,integration_type=excluded.integration_type,detection_state=excluded.detection_state,connection_status=excluded.connection_status,support_level=excluded.support_level,executable_path=excluded.executable_path,capabilities=excluded.capabilities,available=excluded.available,updated_at=excluded.updated_at', [agent.id, agent.name, agent.integrationType, agent.detectionState, agent.connectionStatus, supportLevel, agent.executablePath, JSON.stringify(agent.capabilities), available ? 1 : 0, agent.updatedAt]);
     database.run('DELETE FROM agent_capabilities WHERE agent_id=?', [agent.id]);
-    for (const capability of agent.capabilities) database.run('INSERT INTO agent_capabilities (agent_id,capability,supported,details,updated_at) VALUES (?,?,?,?,?)', [agent.id, capability, 1, agent.integrationDetails ?? null, agent.updatedAt]);
+    for (const capability of agent.capabilities) database.run('INSERT INTO agent_capabilities (agent_id,capability,supported,details,updated_at) VALUES (?,?,?,?,?)', [agent.id, capability, 1, details, agent.updatedAt]);
   });
 }
 
@@ -141,6 +166,30 @@ const codexAdapter = new CodexAdapter({
   },
 });
 registry.register(codexAdapter);
+const antigravityAdapter = new AntigravityAdapter({
+  executablePath: antigravitySettings.executablePath,
+  model: antigravitySettings.model,
+  timeoutMs: antigravitySettings.timeoutMs,
+  persistSession: async (session, directory, taskId) => {
+    if (!session.projectId) return;
+    await store.run('INSERT INTO agent_sessions (id,agent_id,project_id,status,started_at,ended_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,ended_at=excluded.ended_at', [session.id, 'antigravity', session.projectId, session.status, session.startedAt, session.endedAt]);
+    void directory; void taskId;
+  },
+  persistProcess: async (taskId, pid, status, lastError, executablePath) => {
+    const now = new Date().toISOString();
+    const identity = JSON.stringify({ executablePath, taskId });
+    await store.run('INSERT INTO agent_processes (id,agent_id,pid,status,started_at,stopped_at,last_error,identity) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET pid=excluded.pid,status=excluded.status,stopped_at=excluded.stopped_at,last_error=excluded.last_error,identity=excluded.identity', [`antigravity-task:${taskId}`, 'antigravity', pid, status, now, status === 'running' ? null : now, lastError, identity]);
+  },
+  emit: async (type, payload) => {
+    if (type === 'AGENT_OUTPUT' || type === 'AGENT_ERROR') await bus.emit(type, payload as never);
+    if (type === 'AGENT_ERROR') await taskService.updateFromAgent(String(payload.taskId ?? ''), 'failed', String(payload.message ?? 'Antigravity execution failed'));
+    if (type === 'TASK_UPDATED' && payload.status === 'completed') await taskService.complete(String(payload.taskId), String(payload.projectId), String(payload.sessionId), 'antigravity');
+    else if (type === 'TASK_UPDATED' && payload.status === 'cancelled') await taskService.updateFromAgent(String(payload.taskId), 'cancelled');
+    else if (type === 'TASK_UPDATED' && payload.status === 'failed') await taskService.updateFromAgent(String(payload.taskId), 'failed', String(payload.message ?? 'Antigravity execution failed'));
+  },
+});
+if (antigravitySettings.enabled && antigravitySettings.connected) void antigravityAdapter.connect().catch((error) => console.error('Antigravity reconnect failed', error instanceof Error ? error.message : 'unknown error'));
+registry.register(antigravityAdapter);
 const taskCoordinator = new TaskCoordinator(
   store,
   bus,
@@ -160,6 +209,23 @@ const taskCoordinator = new TaskCoordinator(
       await codexAdapter.submitTask(session.id, task.id, task.projectId, task.description);
       return { sessionId: session.id, workspaceRef: workspace, ...(worktree ? { strategy: 'git-worktree' } : {}) };
     }
+    if (task.assignedAgentId === 'antigravity') {
+      if (!antigravitySettings.enabled) throw new Error('Antigravity integration is disabled in settings');
+      const worktree = correctionDirectory ? null : task.executionMode === 'parallel' && await worktreeManager.canIsolate(directory) ? await worktreeManager.create(task.projectId, task.id, directory) : null;
+      const workspace = correctionDirectory ? await validateProjectDirectory(correctionDirectory) : worktree ? await validateProjectDirectory(worktree.directory) : directory;
+      if (worktree) await store.run('INSERT INTO worktree_metadata (id,project_id,task_id,agent_id,repository,directory,branch,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)', [randomUUID(), task.projectId, task.id, 'antigravity', worktree.repository, workspace, worktree.branch, 'active', new Date().toISOString()]);
+      if (!antigravityAdapter.isConnected) await antigravityAdapter.connect();
+      const session = await antigravityAdapter.createSession(task.projectId, workspace);
+      const prompt = [
+        `Project ID: ${task.projectId}`, `Task ID: ${task.id}`, `Session ID: ${session.id}`,
+        `Authorized workspace: ${workspace}`,
+        'Work only inside the authorized workspace. Do not push to Git or edit files outside it.',
+        `Task timeout: ${Math.round(antigravitySettings.timeoutMs / 1000)} seconds`,
+        'Task instructions:', task.description,
+      ].join('\n');
+      await antigravityAdapter.submitTask(session.id, task.id, task.projectId, prompt, { timeoutMs: antigravitySettings.timeoutMs, model: antigravitySettings.model });
+      return { sessionId: session.id, workspaceRef: workspace, ...(worktree ? { strategy: 'git-worktree' } : {}) };
+    }
     if (task.assignedAgentId !== 'opencode') throw new Error(`Agent ${task.assignedAgentId ?? 'unknown'} does not have an executable task adapter`);
     if (!openCodeAdapter.isConnected) await openCodeAdapter.connect();
     const worktree = correctionDirectory ? null : task.executionMode === 'parallel' && await worktreeManager.canIsolate(directory) ? await worktreeManager.create(task.projectId, task.id, directory) : null;
@@ -173,13 +239,14 @@ const taskCoordinator = new TaskCoordinator(
   async (task) => {
     if (!task.sessionId) throw new Error('This task has no cancellable agent session');
     if (task.assignedAgentId === 'codex') await codexAdapter.cancelSession(task.sessionId);
+    else if (task.assignedAgentId === 'antigravity') await antigravityAdapter.cancelSession(task.sessionId);
     else if (task.assignedAgentId === 'opencode') await openCodeAdapter.cancelSession(task.sessionId);
     else throw new Error('This task has no cancellable agent session');
   },
   Number(process.env.DUALFORGE_MAX_CONCURRENT_TASKS ?? 2),
   async (directory) => worktreeManager.canIsolate(directory),
 );
-const supervisorEngine = new SupervisorEngine({ store, bus, tasks: taskCoordinator, worktrees: worktreeManager, supervisor, contextEngine: supervisorContextEngine });
+const supervisorEngine = new SupervisorEngine({ store, bus, tasks: taskCoordinator, worktrees: worktreeManager, supervisor, contextEngine: supervisorContextEngine, getRegisteredAgents: () => registry.list().map((agent) => ({ id: agent.id, capabilities: agent.capabilities })) });
 for (const processRow of store.all<{ id: string; pid: number | null; agent_id: string; identity: string | null; started_at: string | null }>("SELECT id,pid,agent_id,identity,started_at FROM agent_processes WHERE status='running'")) {
   let alive = false;
   if (processRow.pid) {
@@ -209,6 +276,39 @@ bus.subscribe('TASK_COMPLETED', async (event) => {
   }
   await store.run("UPDATE worktree_metadata SET status='completed',last_inspected_at=? WHERE task_id=?", [new Date().toISOString(), taskId]);
 });
+
+async function antigravityStatus() {
+  const detected = await antigravityAdapter.discover();
+  const status = antigravityAdapter.getStatus();
+  const descriptor: AgentDescriptor = {
+    id: 'antigravity', name: 'Antigravity CLI', integrationType: 'cli',
+    detectionState: detected.detected ? 'detected' : 'not-found',
+    connectionStatus: antigravityAdapter.isConnected ? 'connected' : 'disconnected',
+    supportLevel: antigravitySettings.enabled && detected.authenticated ? 'supported' : 'limited',
+    executablePath: detected.executablePath, capabilities: antigravityAdapter.capabilities,
+    available: detected.detected && detected.authenticated === true && antigravitySettings.enabled,
+    updatedAt: new Date().toISOString(),
+    ...(status.version ? { version: status.version } : {}),
+    integrationDetails: !antigravitySettings.enabled ? 'Antigravity integration is disabled in settings.' : detected.message,
+  };
+  await persistAgentDescriptor(descriptor);
+  await store.run('INSERT INTO agent_installations (agent_id,executable_path,version,detected_at,supported) VALUES (?,?,?,?,?) ON CONFLICT(agent_id) DO UPDATE SET executable_path=excluded.executable_path,version=excluded.version,detected_at=excluded.detected_at,supported=excluded.supported', ['antigravity', detected.executablePath, status.version, new Date().toISOString(), detected.authenticated ? 1 : 0]);
+  const activeProject = getActiveProject();
+  const currentTask = store.all<{ id: string; title: string; status: string; session_id: string | null }>("SELECT id,title,status,session_id FROM tasks WHERE assigned_agent_id='antigravity' AND status IN ('running','in_progress') ORDER BY started_at DESC LIMIT 1", [])[0] ?? null;
+  const lastEvent = store.all<{ timestamp: string }>("SELECT timestamp FROM events WHERE payload LIKE '%\"antigravity\"%' ORDER BY timestamp DESC LIMIT 1", [])[0] ?? null;
+  return {
+    installed: detected.detected, detectionState: descriptor.detectionState,
+    connectionStatus: descriptor.connectionStatus, supportLevel: descriptor.supportLevel,
+    executablePath: detected.executablePath, version: status.version, detectedVersion: detected.version ?? null,
+    authenticated: detected.authenticated, models: status.models, model: antigravitySettings.model,
+    timeoutMs: antigravitySettings.timeoutMs, enabled: antigravitySettings.enabled,
+    activeTaskCount: status.activeTaskCount, sessions: antigravityAdapter.getSessions(),
+    capabilities: antigravityAdapter.inspectCapabilities(),
+    currentTask, lastActivityAt: lastEvent?.timestamp ?? null,
+    activeProject: activeProject ? { id: activeProject.id, name: activeProject.name, directory: activeProject.directory } : null,
+    error: antigravityAdapter.getErrors()[0] ?? (!antigravitySettings.enabled ? 'Antigravity integration is disabled in settings.' : null),
+  };
+}
 
 class HttpError extends Error {
   constructor(readonly statusCode: number, readonly code: string, message: string) { super(message); }
@@ -467,6 +567,88 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
     return;
   }
   if (url.pathname === '/api/freebuff/capabilities' && method === 'GET') { send(response, 200, await freebuffAdapter.inspectCapabilities()); return; }
+  if (url.pathname === '/api/antigravity/status' && method === 'GET') { send(response, 200, await antigravityStatus()); return; }
+  if (url.pathname === '/api/antigravity/connect' && method === 'POST') {
+    if (!antigravitySettings.enabled) throw new HttpError(409, 'ANTIGRAVITY_DISABLED', 'Enable the Antigravity integration in settings first');
+    try { await antigravityAdapter.connect(); }
+    catch (error) { throw new HttpError(502, 'ANTIGRAVITY_CONNECT_FAILED', error instanceof Error ? error.message : 'Antigravity connection failed'); }
+    antigravitySettings.connected = true;
+    await saveAntigravitySettings();
+    const version = antigravityAdapter.getVersion();
+    await bus.emit('AGENT_CONNECTED', { agentId: 'antigravity', ...(version ? { version } : {}) });
+    send(response, 200, await antigravityStatus()); return;
+  }
+  if (url.pathname === '/api/antigravity/disconnect' && method === 'POST') {
+    await antigravityAdapter.disconnect();
+    antigravitySettings.connected = false;
+    await saveAntigravitySettings();
+    await bus.emit('AGENT_DISCONNECTED', { agentId: 'antigravity' });
+    await persistAgentDescriptor((await agentManager.discoverAll()).find((agent) => agent.id === 'antigravity')!);
+    send(response, 200, await antigravityStatus()); return;
+  }
+  if (url.pathname === '/api/antigravity/settings' && method === 'PUT') {
+    const body = await readBody(request);
+    if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new HttpError(400, 'INVALID_ANTIGRAVITY_SETTINGS', 'enabled must be a boolean');
+    if (body.model !== undefined && (typeof body.model !== 'string' || !/^[a-z0-9][a-z0-9._:/-]{0,99}$/i.test(body.model))) throw new HttpError(400, 'INVALID_ANTIGRAVITY_SETTINGS', 'model must be a supported model slug');
+    if (body.timeoutMs !== undefined && (!Number.isFinite(Number(body.timeoutMs)) || Number(body.timeoutMs) < 1000 || Number(body.timeoutMs) > 6 * 60 * 60 * 1000)) throw new HttpError(400, 'INVALID_ANTIGRAVITY_SETTINGS', 'timeoutMs must be between 1000 and 21600000');
+    if (body.executablePath !== undefined && body.executablePath !== null && (typeof body.executablePath !== 'string' || body.executablePath.length > 1000)) throw new HttpError(400, 'INVALID_ANTIGRAVITY_SETTINGS', 'executablePath must be a path of at most 1000 characters');
+    if (typeof body.model === 'string') {
+      const known = antigravityAdapter.getModels();
+      if (known.length && !known.includes(body.model)) throw new HttpError(400, 'INVALID_ANTIGRAVITY_SETTINGS', `Model is not offered by the installed CLI. Available: ${known.slice(0, 12).join(', ')}`);
+    }
+    if (body.executablePath !== undefined) {
+      if (body.executablePath !== null) {
+        try { await access(String(body.executablePath), constants.F_OK); }
+        catch { throw new HttpError(400, 'INVALID_ANTIGRAVITY_SETTINGS', 'The executable path does not exist'); }
+      }
+      antigravitySettings.executablePath = body.executablePath as string | null;
+    }
+    if (body.enabled !== undefined) antigravitySettings.enabled = body.enabled as boolean;
+    if (body.model !== undefined) antigravitySettings.model = String(body.model);
+    if (body.timeoutMs !== undefined) antigravitySettings.timeoutMs = Math.trunc(Number(body.timeoutMs));
+    if (!antigravitySettings.enabled) { await antigravityAdapter.disconnect(); antigravitySettings.connected = false; }
+    antigravityAdapter.updateConfig({ executablePath: antigravitySettings.executablePath, model: antigravitySettings.model, timeoutMs: antigravitySettings.timeoutMs });
+    await saveAntigravitySettings();
+    await persistAgentDescriptor((await agentManager.discoverAll()).find((agent) => agent.id === 'antigravity')!);
+    send(response, 200, await antigravityStatus()); return;
+  }
+  if (url.pathname === '/api/antigravity/task' && method === 'POST') {
+    if (!antigravitySettings.enabled) throw new HttpError(409, 'ANTIGRAVITY_DISABLED', 'Enable the Antigravity integration in settings first');
+    const project = getActiveProject();
+    if (!project) throw new HttpError(400, 'NO_ACTIVE_PROJECT', 'Select a project before submitting an Antigravity task');
+    const canonical = await requireProjectDirectory(project.directory);
+    const body = await readBody(request);
+    const instruction = String(body.instruction ?? '').trim();
+    if (!instruction || instruction.length > 20000) throw new HttpError(400, 'INVALID_TASK', 'Task instruction must contain 1–20000 characters');
+    if (!antigravityAdapter.isConnected) {
+      try { await antigravityAdapter.connect(); }
+      catch (error) { throw new HttpError(502, 'ANTIGRAVITY_CONNECT_FAILED', error instanceof Error ? error.message : 'Antigravity connection failed'); }
+      antigravitySettings.connected = true;
+      await saveAntigravitySettings();
+    }
+    const session = await antigravityAdapter.createSession(project.id, canonical);
+    const task = await taskService.create(project.id, instruction.slice(0, 200), instruction);
+    const prompt = `Project ID: ${project.id}\nTask ID: ${task.id}\nSession ID: ${session.id}\nAuthorized workspace: ${canonical}\nWork only inside the authorized workspace. Do not push to Git.\nTask timeout: ${Math.round(antigravitySettings.timeoutMs / 1000)} seconds\nTask instructions:\n${instruction}`;
+    try {
+      await antigravityAdapter.submitTask(session.id, task.id, project.id, prompt, { timeoutMs: antigravitySettings.timeoutMs, model: antigravitySettings.model });
+      send(response, 202, { task, sessionId: session.id }); return;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Antigravity task could not be submitted';
+      await taskService.updateFromAgent(task.id, 'failed', reason);
+      throw new HttpError(502, 'ANTIGRAVITY_TASK_FAILED', reason);
+    }
+  }
+  if (url.pathname === '/api/antigravity/cancel' && method === 'POST') {
+    const body = await readBody(request);
+    const sessionId = String(body.sessionId ?? '');
+    if (!sessionId) throw new HttpError(400, 'INVALID_SESSION', 'Session ID is required');
+    const project = getActiveProject();
+    const session = antigravityAdapter.getSession(sessionId);
+    if (!project || !session || session.projectId !== project.id) throw new HttpError(403, 'SESSION_PROJECT_MISMATCH', 'Antigravity session does not belong to the active project');
+    try { await antigravityAdapter.cancelSession(sessionId); }
+    catch (error) { throw new HttpError(502, 'ANTIGRAVITY_CANCEL_FAILED', error instanceof Error ? error.message : 'Antigravity cancellation failed'); }
+    send(response, 200, { cancelled: true }); return;
+  }
   if (url.pathname === '/api/agents' && method === 'GET') {
     const discovered = await agentManager.discoverAll();
     const foundExecutables = await discovery.discoverCommands(discovery.listManualRegistrations().map((registration) => registration.command));
@@ -503,8 +685,16 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
     if (!adapter) throw new HttpError(409, 'NO_CONTROL_ADAPTER', 'This detected integration has no control adapter');
     if (agentId === 'freebuff') throw new HttpError(409, 'AGENT_CAPABILITY_UNSUPPORTED', freebuffAdapter.integrationDetails);
     const action = agentAction[2];
-    if (action === 'connect') { await adapter.connect(); await bus.emit('AGENT_CONNECTED', { agentId }); send(response, 200, { connected: true }); return; }
-    if (action === 'disconnect') { await adapter.disconnect(); await bus.emit('AGENT_DISCONNECTED', { agentId }); send(response, 200, { connected: false }); return; }
+    if (action === 'connect') {
+      await adapter.connect();
+      if (agentId === 'antigravity') { antigravitySettings.connected = true; await saveAntigravitySettings(); }
+      await bus.emit('AGENT_CONNECTED', { agentId }); send(response, 200, { connected: true }); return;
+    }
+    if (action === 'disconnect') {
+      await adapter.disconnect();
+      if (agentId === 'antigravity') { antigravitySettings.connected = false; await saveAntigravitySettings(); }
+      await bus.emit('AGENT_DISCONNECTED', { agentId }); send(response, 200, { connected: false }); return;
+    }
     const project = getActiveProject(); if (!project) throw new HttpError(400, 'NO_ACTIVE_PROJECT', 'Select an active project first');
     if (!adapter.isConnected) throw new HttpError(409, 'AGENT_DISCONNECTED', 'Connect the agent first');
     if (adapter === openCodeAdapter) {
@@ -543,9 +733,14 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
     if (!project) throw new HttpError(400, 'NO_ACTIVE_PROJECT', 'Select a project first');
     await requireProjectDirectory(project.directory);
     const body = await readBody(request);
-    try { send(response, 201, await supervisorEngine.createRun({ objective: String(body.objective ?? ''), mode: String(body.mode ?? 'semi-autonomous'), autonomousApproved: body.autonomousApproved === true }, project)); }
+    try { send(response, 201, await supervisorEngine.createRun({
+      objective: String(body.objective ?? ''), mode: String(body.mode ?? 'semi-autonomous'), autonomousApproved: body.autonomousApproved === true,
+      collaborationPolicy: body.collaborationPolicy === undefined ? undefined : String(body.collaborationPolicy),
+      selectedAgentId: typeof body.selectedAgentId === 'string' ? body.selectedAgentId : undefined,
+      maxConcurrency: body.maxConcurrency === undefined ? undefined : Number(body.maxConcurrency),
+    }, project)); }
     catch (error) {
-      if (error instanceof Error && /emergency|1–10000|requires explicit approval/i.test(error.message)) throw new HttpError(409, 'RUN_REJECTED', error.message);
+      if (error instanceof Error && /emergency|1–10000|requires explicit approval|concurrency must|SINGLE_AGENT|collaboration policy|No authenticated|selected agent/i.test(error.message)) throw new HttpError(409, 'RUN_REJECTED', error.message);
       throw new HttpError(502, 'SUPERVISOR_PLANNING_FAILED', error instanceof Error ? error.message : 'Planning failed');
     }
     return;

@@ -17,10 +17,13 @@ target/
 *.log
 .env.*
 !.env.example
+.codex/
+/.opencode/auth.json
 *.pem
 *.key
 credentials*.json
 auth.json
+logs/
 .commandcode/
 .dualforge/
 worktrees/

@@ -49,7 +49,7 @@ describe('Supervisor engine deterministic orchestration', () => {
       recordConflict: async () => undefined,
       recordChange: async () => undefined,
     } as unknown as TaskCoordinator;
-    const worktrees = { reviewArtifact: async () => ({ files: [] as string[], diff: '' }), integrate: async () => ({ files: [] as string[], targetBranch: 'main' }), canIsolate: async () => false } as unknown as GitWorktreeManager;
+    const worktrees = { reviewArtifact: async () => ({ files: ['src/changed.ts'], diff: 'diff --git a/src/changed.ts b/src/changed.ts\n+implemented' }), integrate: async () => ({ files: [] as string[], targetBranch: 'main' }), canIsolate: async () => false } as unknown as GitWorktreeManager;
     const supervisor = {
       createPlan: async () => ({ tasks: plan, source: 'gemma' as const }),
       decide: async (_context: unknown, _allowed: unknown, fallback: { action: string }) => ({ decision: fallback, source: 'fallback' as const, invalidAttempts: 0 }),
@@ -85,15 +85,16 @@ describe('Supervisor engine deterministic orchestration', () => {
     for (const task of created) { task.status = 'completed'; await bus.emit('TASK_COMPLETED', { taskId: task.id, projectId: project.id } as never); }
     await engine.idle();
     const detail = engine.getRunDetail(run.id);
-    expect(detail.state).toBe('COMPLETED');
+    expect(detail.state).toBe('BLOCKED');
     const tests = store.all<{ passed: number; command: string }>('SELECT passed,command FROM supervisor_test_results WHERE run_id=?', [run.id]);
     expect(tests.length).toBeGreaterThan(0);
     expect(tests[0]?.command).toContain('pytest');
     expect(tests.some((test) => test.passed === 1)).toBe(true);
-    const report = detail.report as { status: string; tests: string; integration: string };
-    expect(report.status).toBe('COMPLETED');
+    const report = detail.report as { status: string; tests: string; integration: string; reasons: string[] };
+    expect(report.status).toBe('PARTIAL');
     expect(report.tests).toBe('PASSED');
     expect(report.integration).toContain('No isolated worktree');
+    expect(report.reasons.join(' ')).toContain('independent review');
   }, 30000);
 
   it('enforces approval modes, pause/resume, and emergency stop', async () => {
@@ -147,6 +148,99 @@ describe('Supervisor engine deterministic orchestration', () => {
     expect(JSON.parse(String(engine.getRun(run.id)?.counters)).corrections).toBe(1);
     const reviewRows = store.all<{ verdict: string }>('SELECT verdict FROM supervisor_reviews WHERE run_id=?', [run.id]);
     expect(reviewRows[0]?.verdict).toBe('CHANGES_REQUIRED');
+  }, 30000);
+
+  it('delegates a planned task to Antigravity and reviews it with another agent', async () => {
+    await store.run("INSERT OR REPLACE INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES ('antigravity','Antigravity CLI','cli','detected','connected','supported','agy','[\"task-submission\"]',1,?)", [new Date().toISOString()]);
+    engine['options'].supervisor.createPlan = async () => ({
+      tasks: [{ title: 'Implement UI', description: 'Create the UI', agentId: 'antigravity', dependencies: [], acceptanceCriteria: 'UI renders', reviewRequired: true }],
+      source: 'gemma' as const,
+    });
+    const run = await engine.createRun({ objective: 'Build a UI', mode: 'semi-autonomous' }, project) as { id: string };
+    await engine.approveRun(run.id);
+    const implementation = created.find((task) => !task.title.startsWith('Review:'))!;
+    expect(implementation.assignedAgentId).toBe('antigravity');
+    implementation.status = 'completed';
+    await bus.emit('TASK_COMPLETED', { taskId: implementation.id, projectId: project.id } as never);
+    await engine.idle();
+    const review = created.find((task) => task.title.startsWith('Review:'));
+    expect(review?.assignedAgentId).toBe('opencode');
+    expect(store.all<{ action: string }>('SELECT action FROM supervisor_decisions WHERE run_id=?', [run.id]).map((row) => row.action)).toContain('REQUEST_REVIEW');
+  });
+
+  it('decomposes substantial ALL_AVAILABLE requests and distributes work deterministically', async () => {
+    for (const [id, name] of [['codex', 'Codex'], ['antigravity', 'Antigravity']]) await store.run('INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES (?,?,\'cli\',\'detected\',\'connected\',\'supported\',?,?,1,?)', [id, name, id, '["task-submission"]', new Date().toISOString()]);
+    engine['options'].supervisor.createPlan = async () => ({ tasks: [{ title: 'Build application', description: 'Implement the full app', agentId: 'opencode', dependencies: [], acceptanceCriteria: 'The requested application works', reviewRequired: true }], source: 'gemma' as const });
+    const run = await engine.createRun({ objective: 'Build an inventory management web application with a REST API, SQLite database, responsive frontend, automated tests and documentation.', mode: 'manual' }, project) as { id: string; plan: PlannedTask[]; collaborationPolicy: string; eligibleAgents: string[]; maxConcurrency: number };
+    expect(run.collaborationPolicy).toBe('ALL_AVAILABLE');
+    expect(run.eligibleAgents).toEqual(['antigravity', 'codex', 'opencode']);
+    expect(run.plan).toHaveLength(3);
+    expect(new Set(run.plan.map((task) => task.agentId))).toEqual(new Set(run.eligibleAgents));
+    expect(run.maxConcurrency).toBe(1);
+  });
+
+  it('runs independent cross-agent reviews until every eligible agent has participated', async () => {
+    for (const [id, name] of [['codex', 'Codex'], ['antigravity', 'Antigravity']]) await store.run('INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES (?,?,\'cli\',\'detected\',\'connected\',\'supported\',?,?,1,?)', [id, name, id, '["task-submission"]', new Date().toISOString()]);
+    engine['options'].supervisor.createPlan = async () => ({ tasks: [{ title: 'Implement API', description: 'Create one endpoint', agentId: 'opencode', dependencies: [], acceptanceCriteria: 'Endpoint responds', reviewRequired: true }], source: 'gemma' as const });
+    const run = await engine.createRun({ objective: 'Add one API endpoint', mode: 'autonomous', autonomousApproved: true }, project) as { id: string };
+    const finishTask = async (task: DevelopmentTask) => {
+      task.status = 'completed';
+      await store.run("UPDATE tasks SET status='completed',started_at=COALESCE(started_at,?),completed_at=? WHERE id=?", [new Date().toISOString(), new Date().toISOString(), task.id]);
+      await bus.emit('TASK_COMPLETED', { taskId: task.id, projectId: project.id } as never);
+      await engine.idle();
+    };
+    const implementation = created.find((task) => task.title === 'Implement API')!;
+    await finishTask(implementation);
+    for (const reviewerId of ['antigravity', 'codex']) {
+      const review = created.find((task) => task.title.startsWith('Review:') && task.assignedAgentId === reviewerId && task.status !== 'completed');
+      expect(review).toBeDefined();
+      await finishTask(review!);
+    }
+    const reviewRows = store.all<{ reviewer_agent_id: string }>('SELECT reviewer_agent_id FROM supervisor_reviews WHERE run_id=? ORDER BY reviewer_agent_id', [run.id]);
+    expect(reviewRows.map((row) => row.reviewer_agent_id)).toEqual(['antigravity', 'codex']);
+    expect(store.all<{ type: string }>('SELECT type FROM collaboration_messages WHERE project_id=? AND type IN (\'REVIEW_REQUESTED\',\'REVIEW_COMPLETED\')', [project.id]).map((row) => row.type)).toContain('REVIEW_REQUESTED');
+    expect(store.all<{ type: string }>('SELECT type FROM collaboration_messages WHERE project_id=? AND type IN (\'REVIEW_REQUESTED\',\'REVIEW_COMPLETED\')', [project.id]).map((row) => row.type)).toContain('REVIEW_COMPLETED');
+    const detail = engine.getRunDetail(run.id);
+    expect(detail.state).toBe('COMPLETED');
+    expect((detail.report as { participatingAgents: string[] }).participatingAgents.sort()).toEqual(['antigravity', 'codex', 'opencode']);
+  }, 30000);
+
+  it('honors SINGLE_AGENT selection without dispatching other agents', async () => {
+    await store.run("INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES ('codex','Codex','cli','detected','connected','supported','codex','[\"task-submission\"]',1,?)", [new Date().toISOString()]);
+    const run = await engine.createRun({ objective: 'A simple request', mode: 'manual', collaborationPolicy: 'SINGLE_AGENT', selectedAgentId: 'codex' }, project) as { plan: PlannedTask[]; eligibleAgents: string[]; collaborationPolicy: string };
+    expect(run.collaborationPolicy).toBe('SINGLE_AGENT');
+    expect(run.eligibleAgents).toEqual(['codex']);
+    expect(run.plan.every((task) => task.agentId === 'codex')).toBe(true);
+  });
+
+  it('does not create a review task when no actual code artifact is available', async () => {
+    await store.run("INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES ('codex','Codex','cli','detected','connected','supported','codex','[\"task-submission\"]',1,?)", [new Date().toISOString()]);
+    engine['options'].worktrees.reviewArtifact = async () => ({ files: [], diff: '' });
+    engine['options'].supervisor.createPlan = async () => ({ tasks: [{ title: 'Implement API', description: 'Create one endpoint', agentId: 'opencode', dependencies: [], acceptanceCriteria: 'Endpoint responds', reviewRequired: true }], source: 'gemma' as const });
+    const run = await engine.createRun({ objective: 'Add one API endpoint', mode: 'autonomous', autonomousApproved: true }, project) as { id: string };
+    const implementation = created.find((task) => task.title === 'Implement API')!;
+    implementation.status = 'completed';
+    await bus.emit('TASK_COMPLETED', { taskId: implementation.id, projectId: project.id } as never);
+    await engine.idle();
+    expect(created.some((task) => task.title.startsWith('Review:'))).toBe(false);
+    expect(store.all<{ verdict: string }>('SELECT verdict FROM supervisor_reviews WHERE run_id=?', [run.id]).map((row) => row.verdict)).toContain('UNVERIFIED');
+  }, 30000);
+
+  it('excludes an execution-failing agent and reassigns the task once to a healthy peer', async () => {
+    await store.run("INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES ('codex','Codex','cli','detected','connected','supported','codex','[\"task-submission\"]',1,?)", [new Date().toISOString()]);
+    const run = await engine.createRun({ objective: 'Build a Python calculator', mode: 'autonomous', autonomousApproved: true }, project) as { id: string };
+    const task = created[0]!;
+    task.status = 'failed';
+    await store.run("UPDATE tasks SET status='failed',error=? WHERE id=?", ['Agent failed task', task.id]);
+    await bus.emit('TASK_FAILED', { taskId: task.id, projectId: project.id, error: 'Antigravity reported a failed step.' } as never);
+    await engine.idle();
+
+    const mapping = store.all<{ plan_index: number; task_id: string | null }>('SELECT plan_index,task_id FROM supervisor_run_tasks WHERE run_id=? AND plan_index=0', [run.id])[0];
+    const replacement = created.find((candidate) => candidate.id === mapping?.task_id);
+    expect(replacement?.assignedAgentId).toBe('codex');
+    expect(replacement?.id).not.toBe(task.id);
+    expect(JSON.parse(String(engine.getRun(run.id)?.excluded_agents)).map((entry: { id: string }) => entry.id)).toContain('opencode');
+    expect(store.all<{ action: string }>('SELECT action FROM supervisor_decisions WHERE run_id=? AND action=?', [run.id, 'REASSIGN_TASK'])).toHaveLength(1);
   }, 30000);
 
   it('bounds correction and retry counters', async () => {
