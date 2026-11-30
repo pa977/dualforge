@@ -9,6 +9,7 @@ import { SqliteStore } from '../backend/src/database/store.js';
 import { EventBus } from '../backend/src/events/event-bus.js';
 import { TaskCoordinator } from '../backend/src/services/task-coordinator.js';
 import { GitWorktreeManager } from '../backend/src/services/git-worktree-manager.js';
+import { detectTestCommand, runTests } from '../backend/src/services/test-runner.js';
 import { isValidRunTransition, SupervisorEngine, type RunState } from '../backend/src/services/supervisor-engine.js';
 
 describe('Supervisor engine deterministic orchestration', () => {
@@ -150,6 +151,16 @@ describe('Supervisor engine deterministic orchestration', () => {
     expect(reviewRows[0]?.verdict).toBe('CHANGES_REQUIRED');
   }, 30000);
 
+  it('keeps OpenCode as the primary coder when Ollama is unavailable and both agents are eligible', async () => {
+    await store.run("INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES ('codex','Codex','cli','detected','connected','supported','codex','[\"task-submission\"]',1,?)", [new Date().toISOString()]);
+    engine['options'].supervisor.createPlan = async () => { throw new Error('Ollama is unavailable'); };
+    const run = await engine.createRun({ objective: 'Build a Python calculator', mode: 'autonomous', autonomousApproved: true }, project) as { id: string; state: RunState; plan: PlannedTask[] };
+    expect(run.state).toBe('PAUSED');
+    expect(run.plan).toHaveLength(1);
+    expect(run.plan[0]?.agentId).toBe('opencode');
+    expect(store.all<{ plan_source: string }>('SELECT plan_source FROM supervisor_runs WHERE id=?', [run.id])[0]?.plan_source).toBe('fallback');
+  });
+
   it('delegates a planned task to Antigravity and reviews it with another agent', async () => {
     await store.run("INSERT OR REPLACE INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES ('antigravity','Antigravity CLI','cli','detected','connected','supported','agy','[\"task-submission\"]',1,?)", [new Date().toISOString()]);
     engine['options'].supervisor.createPlan = async () => ({
@@ -173,8 +184,9 @@ describe('Supervisor engine deterministic orchestration', () => {
     engine['options'].supervisor.createPlan = async () => ({ tasks: [{ title: 'Build application', description: 'Implement the full app', agentId: 'opencode', dependencies: [], acceptanceCriteria: 'The requested application works', reviewRequired: true }], source: 'gemma' as const });
     const run = await engine.createRun({ objective: 'Build an inventory management web application with a REST API, SQLite database, responsive frontend, automated tests and documentation.', mode: 'manual' }, project) as { id: string; plan: PlannedTask[]; collaborationPolicy: string; eligibleAgents: string[]; maxConcurrency: number };
     expect(run.collaborationPolicy).toBe('ALL_AVAILABLE');
-    expect(run.eligibleAgents).toEqual(['antigravity', 'codex', 'opencode']);
+    expect(run.eligibleAgents).toEqual(['opencode', 'antigravity', 'codex']);
     expect(run.plan).toHaveLength(3);
+    expect(run.plan[0]?.agentId).toBe('opencode');
     expect(new Set(run.plan.map((task) => task.agentId))).toEqual(new Set(run.eligibleAgents));
     expect(run.maxConcurrency).toBe(1);
   });
@@ -253,4 +265,62 @@ describe('Supervisor engine deterministic orchestration', () => {
     expect(counters.retries ?? 0).toBeLessThanOrEqual(3);
     expect(store.all('SELECT id FROM supervisor_decisions WHERE run_id=? AND action IN (\'RETRY_TASK\',\'REASSIGN_TASK\',\'FAIL_RUN\',\'PAUSE_RUN\')', [run.id]).length).toBeGreaterThan(0);
   });
+
+  it('does not fabricate tests when the project has no local test files', async () => {
+    const empty = await mkdtemp(path.join(os.tmpdir(), 'dualforge-no-tests-'));
+    try {
+      await writeFile(path.join(empty, 'package.json'), JSON.stringify({ name: 'empty', version: '1.0.0' }));
+      const command = detectTestCommand(empty);
+      expect(command.args).toEqual([]);
+      expect(command.reason).toMatch(/no python test files/i);
+      const result = await runTests({ projectDirectory: empty, command });
+      expect(result.skipped).toBe(true);
+      expect(result.passed).toBe(false);
+    } finally { await rm(empty, { recursive: true, force: true }); }
+  });
+
+  it('classifies pytest output with no collected tests as no tests rather than failure', async () => {
+    const empty = await mkdtemp(path.join(os.tmpdir(), 'dualforge-no-collected-tests-'));
+    try {
+      await writeFile(path.join(empty, 'test_placeholder.py'), '# deliberately empty\n');
+      const result = await runTests({ projectDirectory: empty, command: detectTestCommand(empty), timeoutMs: 30000 });
+      expect(result.passed).toBe(false);
+      expect(result.noTests).toBe(true);
+    } finally { await rm(empty, { recursive: true, force: true }); }
+  }, 30000);
+
+  it('keeps agents eligible and requests a correction when no review artifact is available', async () => {
+    await store.run("INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES ('codex','Codex','cli','detected','connected','supported','codex','[\"task-submission\"]',1,?)", [new Date().toISOString()]);
+    engine['options'].worktrees.reviewArtifact = async () => ({ files: [], diff: '' });
+    await writeFile(path.join(project.directory, 'test_calculator.py'), 'def test_failure():\n    assert False\n');
+    engine['options'].supervisor.createPlan = async () => ({ tasks: [{ title: 'Implement API', description: 'Create one endpoint', agentId: 'opencode', dependencies: [], acceptanceCriteria: 'Endpoint responds', reviewRequired: true }], source: 'gemma' as const });
+    const run = await engine.createRun({ objective: 'Add one API endpoint', mode: 'autonomous', autonomousApproved: true }, project) as { id: string };
+    const implementation = created.find((task) => task.title === 'Implement API')!;
+    await store.run("UPDATE tasks SET status='completed',completed_at=? WHERE id=?", [new Date().toISOString(), implementation.id]);
+    implementation.status = 'completed';
+    await bus.emit('TASK_COMPLETED', { taskId: implementation.id, projectId: project.id } as never);
+    await engine.idle();
+    expect(created.some((task) => task.title.startsWith('Review:'))).toBe(false);
+    const exclusions = JSON.parse(String(engine.getRun(run.id)?.excluded_agents)) as Array<{ id: string; reason: string }>;
+    expect(exclusions.some((entry) => /artifact/i.test(entry.reason))).toBe(false);
+    expect(created.some((task) => task.title.startsWith('Correction:'))).toBe(true);
+    expect(String(engine.getRun(run.id)?.error ?? '')).not.toContain('No eligible agent');
+  }, 30000);
+
+  it('uses recorded filesystem changes as a real review artifact in a non-Git project', async () => {
+    await store.run("INSERT INTO agents (id,name,integration_type,detection_state,connection_status,support_level,executable_path,capabilities,available,updated_at) VALUES ('codex','Codex','cli','detected','connected','supported','codex','[\"task-submission\"]',1,?)", [new Date().toISOString()]);
+    engine['options'].worktrees.reviewArtifact = async () => ({ files: [], diff: '' });
+    engine['options'].supervisor.createPlan = async () => ({ tasks: [{ title: 'Implement API', description: 'Create one endpoint', agentId: 'opencode', dependencies: [], acceptanceCriteria: 'Endpoint responds', reviewRequired: true }], source: 'gemma' as const });
+    const run = await engine.createRun({ objective: 'Add one API endpoint', mode: 'autonomous', autonomousApproved: true }, project) as { id: string };
+    const implementation = created.find((task) => task.title === 'Implement API')!;
+    await store.run('INSERT INTO change_records (id,project_id,task_id,agent_id,path,change_type,source,detected_at,summary) VALUES (?,?,?,?,?,?,?,?,?)', [randomUUID(), project.id, null, null, 'test_calculator.py', 'modified', 'filesystem', new Date().toISOString(), 'filesystem observed modified for test_calculator.py']);
+    await store.run("UPDATE tasks SET status='completed',completed_at=? WHERE id=?", [new Date().toISOString(), implementation.id]);
+    implementation.status = 'completed';
+    await bus.emit('TASK_COMPLETED', { taskId: implementation.id, projectId: project.id } as never);
+    await engine.idle();
+    const review = created.find((task) => task.title.startsWith('Review:'));
+    expect(review?.assignedAgentId).toBe('codex');
+    expect(review?.description).toContain('test_calculator.py');
+    expect(store.all<{ plan_source: string }>('SELECT plan_source FROM supervisor_runs WHERE id=?', [run.id])[0]?.plan_source).toBe('gemma');
+  }, 30000);
 });

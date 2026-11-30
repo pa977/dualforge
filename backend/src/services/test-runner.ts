@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 
 export interface TestCommand {
@@ -18,14 +18,30 @@ export interface TestRunResult {
   timedOut: boolean;
   cancelled: boolean;
   skipped: boolean;
+  noTests: boolean;
 }
 
 const SAFE_EXECUTABLES = new Set(['npm', 'npm.cmd', 'python', 'python.exe', 'python3', 'py', 'pytest', 'pytest.exe']);
 const SAFE_ARGS = new Set(['test', '-m', '-q', 'pytest', 'unittest', 'discover', '-s', 'tests', 'run']);
 const SCRIPT_INJECTION = /[;&|`><$()\r\n]/;
 const MAX_OUTPUT = 20000;
+const NO_TESTS_PATTERN = /no tests ran|collected 0 items|no test files found|no tests found|TOTAL:\s*0/i;
+
+export function testRunFoundNoTests(output: string): boolean {
+  return NO_TESTS_PATTERN.test(output);
+}
+
+function hasLocalPythonTestFiles(projectDirectory: string): boolean {
+  for (const directory of [projectDirectory, path.join(projectDirectory, 'tests'), path.join(projectDirectory, 'test')]) {
+    try {
+      if (readdirSync(directory, { withFileTypes: true }).some((entry) => entry.isFile() && (/^test_.*\.py$/.test(entry.name) || /_test\.py$/.test(entry.name)))) return true;
+    } catch { /* Directory is absent or unreadable. */ }
+  }
+  return false;
+}
 
 export function validateTestCommand(command: TestCommand): boolean {
+  if (command.reason) return false;
   if (!SAFE_EXECUTABLES.has(command.executable.toLowerCase())) return false;
   if (!Array.isArray(command.args) || command.args.length > 12) return false;
   if (command.descriptor.length > 200) return false;
@@ -54,6 +70,7 @@ export function detectTestCommand(projectDirectory: string): TestCommand {
   if (packageText.includes('vitest') || packageText.includes('jest')) {
     return { executable: npmExecutable, args: [], descriptor: 'npm test', reason: 'No test script is declared in package.json.' };
   }
+  if (!hasLocalPythonTestFiles(projectDirectory)) return { executable: pythonExecutable, args: [], descriptor: 'python -m pytest -q', reason: 'No Python test files were found in the project root; no tests were fabricated.' };
   return validateTestCommand(pythonCommand) ? pythonCommand : { executable: pythonExecutable, args: [], descriptor: '', reason: 'No trusted test command could be derived.' };
 }
 
@@ -68,7 +85,7 @@ export async function runTests(options: TestRunOptions): Promise<TestRunResult> 
   const { projectDirectory, command } = options;
   const skipped = !validateTestCommand(command);
   if (skipped) {
-    return { command: command.descriptor, passed: false, exitCode: null, output: command.reason ?? 'Test command was rejected.', durationMs: 0, timedOut: false, cancelled: false, skipped: true };
+    return { command: command.descriptor, passed: false, exitCode: null, output: command.reason ?? 'Test command was rejected.', durationMs: 0, timedOut: false, cancelled: false, skipped: true, noTests: false };
   }
   const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(1000, Math.trunc(options.timeoutMs!)) : 120000;
   const started = Date.now();
@@ -90,7 +107,9 @@ export async function runTests(options: TestRunOptions): Promise<TestRunResult> 
   });
   if (!settled) { settled = true; clearTimeout(timer); options.signal?.removeEventListener('abort', abort); }
   const passed = !timedOut && !cancelled && exitCode === 0;
-  return { command: command.descriptor, passed, exitCode, output: output.trim(), durationMs: Date.now() - started, timedOut, cancelled, skipped: false };
+  const cleanOutput = output.trim();
+  const noTests = !passed && testRunFoundNoTests(cleanOutput);
+  return { command: command.descriptor, passed, exitCode, output: cleanOutput, durationMs: Date.now() - started, timedOut, cancelled, skipped: false, noTests };
 }
 
 function terminate(child: ChildProcess): void {

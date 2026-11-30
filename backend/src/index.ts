@@ -247,6 +247,33 @@ const taskCoordinator = new TaskCoordinator(
   async (directory) => worktreeManager.canIsolate(directory),
 );
 const supervisorEngine = new SupervisorEngine({ store, bus, tasks: taskCoordinator, worktrees: worktreeManager, supervisor, contextEngine: supervisorContextEngine, getRegisteredAgents: () => registry.list().map((agent) => ({ id: agent.id, capabilities: agent.capabilities })) });
+
+async function startProjectMonitoring(project: Project): Promise<void> {
+  if (monitors.has(project.id)) { await monitorStarts.get(project.id); return; }
+  const monitor = new FilesystemMonitor(({ type, path: relativePath }) => {
+    const activeTask = store.all<{ id: string }>("SELECT id FROM tasks WHERE project_id=? AND status IN ('running','in_progress') ORDER BY started_at DESC LIMIT 1", [project.id])[0];
+    void bus.emit(type, { projectId: project.id, path: relativePath, taskId: activeTask?.id ?? null }).catch((error: unknown) => console.error('Filesystem event persistence failed', error));
+    void taskCoordinator.recordChange(project.id, relativePath, 'filesystem', type.toLowerCase().replace('file_', '')).catch((error: unknown) => console.error('Filesystem change persistence failed', error));
+  });
+  const start = monitor.start(project.id, project.directory);
+  monitors.set(project.id, monitor);
+  const stopGit = gitMonitor.watch(project.directory, async (status, changedPaths) => {
+    await bus.emit('GIT_CHANGE_DETECTED', { projectId: project.id, summary: `Branch ${status.branch}; ${status.changes.length} working tree change(s)` });
+    for (const changedPath of changedPaths) await taskCoordinator.recordChange(project.id, changedPath, 'git', 'status_changed');
+    for (const conflictPath of status.conflicts) await taskCoordinator.recordConflict(project.id, conflictPath, `Git reports an unresolved merge conflict in ${conflictPath}.`, 'concurrent-change');
+  });
+  gitWatches.set(project.id, stopGit);
+  const ready = Promise.all([start, stopGit.ready]).then(() => undefined);
+  monitorStarts.set(project.id, ready);
+  try { await ready; }
+  catch (error) {
+    stopGit(); gitWatches.delete(project.id);
+    await monitor.stop(); monitors.delete(project.id);
+    monitorStarts.delete(project.id);
+    throw error;
+  } finally { monitorStarts.delete(project.id); }
+}
+
 for (const processRow of store.all<{ id: string; pid: number | null; agent_id: string; identity: string | null; started_at: string | null }>("SELECT id,pid,agent_id,identity,started_at FROM agent_processes WHERE status='running'")) {
   let alive = false;
   if (processRow.pid) {
@@ -262,6 +289,8 @@ for (const processRow of store.all<{ id: string; pid: number | null; agent_id: s
 }
 await taskCoordinator.recoverInterruptedTasks();
 await supervisorEngine.recoverRuns();
+const activeProject = getActiveProject();
+if (activeProject) await startProjectMonitoring(activeProject).catch((error: unknown) => console.error('Project monitoring failed to start', error instanceof Error ? error.message : error));
 bus.subscribe('TASK_COMPLETED', async (event) => {
   const taskId = String(event.payload.taskId ?? '');
   const current = store.all<{ project_id: string; directory: string; agent_id: string }>('SELECT project_id,directory,agent_id FROM worktree_metadata WHERE task_id=?', [taskId])[0];
@@ -438,7 +467,9 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
       database.run('UPDATE projects SET is_active=0 WHERE is_active=1');
       database.run('UPDATE projects SET is_active=1,last_opened_at=? WHERE id=?', [now, id]);
     });
-    send(response, 200, toProject(store.all<Record<string, unknown>>('SELECT * FROM projects WHERE id=?', [id])[0]!)); return;
+    const selectedProject = toProject(store.all<Record<string, unknown>>('SELECT * FROM projects WHERE id=?', [id])[0]!);
+    await startProjectMonitoring(selectedProject).catch((error: unknown) => console.error('Project monitoring failed to start', error instanceof Error ? error.message : error));
+    send(response, 200, selectedProject); return;
   }
   const deleteProject = url.pathname.match(/^\/api\/projects\/([^/]+)$/);
   if (deleteProject && method === 'DELETE') {
@@ -840,28 +871,7 @@ async function api(request: IncomingMessage, response: ServerResponse): Promise<
   if (url.pathname === '/api/monitoring/filesystem' && method === 'POST') {
     const project = getActiveProject(); if (!project) { send(response, 400, { error: 'Select an active project first', code: 'NO_ACTIVE_PROJECT' }); return; }
     await requireProjectDirectory(project.directory);
-    if (monitors.has(project.id)) { await monitorStarts.get(project.id); send(response, 200, { watching: true }); return; }
-    const monitor = new FilesystemMonitor(({ type, path: relativePath }) => {
-      const activeTask = store.all<{ id: string }>("SELECT id FROM tasks WHERE project_id=? AND status IN ('running','in_progress') ORDER BY started_at DESC LIMIT 1", [project.id])[0];
-      void bus.emit(type, { projectId: project.id, path: relativePath, taskId: activeTask?.id ?? null }).catch((error: unknown) => console.error('Filesystem event persistence failed', error));
-      void taskCoordinator.recordChange(project.id, relativePath, 'filesystem', type.toLowerCase().replace('file_', '')).catch((error: unknown) => console.error('Filesystem change persistence failed', error));
-    });
-    const start = monitor.start(project.id, project.directory);
-    monitors.set(project.id, monitor);
-    const stopGit = gitMonitor.watch(project.directory, async (status, changedPaths) => {
-      await bus.emit('GIT_CHANGE_DETECTED', { projectId: project.id, summary: `Branch ${status.branch}; ${status.changes.length} working tree change(s)` });
-      for (const changedPath of changedPaths) await taskCoordinator.recordChange(project.id, changedPath, 'git', 'status_changed');
-      for (const conflictPath of status.conflicts) await taskCoordinator.recordConflict(project.id, conflictPath, `Git reports an unresolved merge conflict in ${conflictPath}.`, 'concurrent-change');
-    });
-    gitWatches.set(project.id, stopGit);
-    const ready = Promise.all([start, stopGit.ready]).then(() => undefined);
-    monitorStarts.set(project.id, ready);
-    try { await ready; }
-    catch (error) {
-      stopGit(); gitWatches.delete(project.id);
-      await monitor.stop(); monitors.delete(project.id);
-      throw error;
-    } finally { monitorStarts.delete(project.id); }
+    await startProjectMonitoring(project);
     send(response, 200, { watching: true, gitWatching: true }); return;
   }
   if (url.pathname === '/api/monitoring/filesystem' && method === 'DELETE') {

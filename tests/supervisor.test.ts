@@ -101,11 +101,21 @@ describe('Structured Supervisor decisions and autonomous planning', () => {
       ? new Response(JSON.stringify({ models: [{ name: 'gemma3:1b' }] }), { status: 200 })
       : new Response(JSON.stringify({ message: { content: 'not a plan' } }), { status: 200 })));
     const supervisor = new OllamaSupervisor({ provider: 'ollama', endpoint: 'http://127.0.0.1:11434', model: 'gemma3:1b' });
-    const plan = await supervisor.createPlan('Build a calculator', '{"files":[]}', ['opencode', 'codex']);
+    const plan = await supervisor.createPlan('Build a calculator', '{"files":[]}', ['codex', 'opencode']);
     expect(plan.source).toBe('fallback');
     expect(plan.tasks).toHaveLength(1);
     expect(plan.tasks[0]?.agentId).toBe('opencode');
     expect(plan.tasks[0]?.reviewRequired).toBe(true);
+  });
+
+  it('keeps the first available agent as the primary coder when OpenCode is absent', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => String(input).endsWith('/api/tags')
+      ? new Response(JSON.stringify({ models: [{ name: 'gemma3:1b' }] }), { status: 200 })
+      : new Response(JSON.stringify({ message: { content: 'not a plan' } }), { status: 200 })));
+    const supervisor = new OllamaSupervisor({ provider: 'ollama', endpoint: 'http://127.0.0.1:11434', model: 'gemma3:1b' });
+    const plan = await supervisor.createPlan('Build a calculator', '{"files":[]}', ['antigravity', 'codex']);
+    expect(plan.source).toBe('fallback');
+    expect(plan.tasks[0]?.agentId).toBe('antigravity');
   });
 
   it('falls back safely when a decision response is malformed or Ollama is unavailable', async () => {

@@ -38,6 +38,13 @@ export interface SupervisorObservation {
 
 export type CodingAgentId = string;
 
+export const PRIMARY_CODING_AGENT = 'opencode';
+
+export function preferPrimaryAgent(agents: readonly string[]): string[] {
+  if (!agents.includes(PRIMARY_CODING_AGENT)) return [...agents];
+  return [PRIMARY_CODING_AGENT, ...agents.filter((agent) => agent !== PRIMARY_CODING_AGENT)];
+}
+
 export interface PlannedTask {
   title: string;
   description: string;
@@ -275,7 +282,7 @@ export class OllamaSupervisor {
       try { return { tasks: validatePlan(JSON.parse(body.message?.content ?? ''), availableAgents, Math.min(6, Math.max(3, availableAgents.length))), source: 'gemma' }; }
       catch { /* A bounded deterministic plan is used after invalid responses. */ }
     }
-    const agentId = availableAgents[0]!;
+    const agentId = preferPrimaryAgent(availableAgents)[0]!;
     return { source: 'fallback', tasks: [{
       title: 'Implement the requested change', description: objective.trim(), agentId,
       dependencies: [], acceptanceCriteria: 'Implement the user request and report changed files and verification results.', reviewRequired: true,

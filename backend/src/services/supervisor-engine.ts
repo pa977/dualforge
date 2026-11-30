@@ -3,14 +3,14 @@ import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CollaborationMessage, DevelopmentTask } from '@dualforge/shared';
 import {
-  fallbackDecision, OllamaSupervisor, SupervisorContextEngine,
+  fallbackDecision, OllamaSupervisor, preferPrimaryAgent, SupervisorContextEngine,
   type CodingAgentId, type PlannedTask, type SupervisorAction, type SupervisorDecision,
 } from '@dualforge/supervisor';
 import { SqliteStore } from '../database/store.js';
 import { EventBus } from '../events/event-bus.js';
 import { TaskCoordinator } from './task-coordinator.js';
 import { GitWorktreeManager } from './git-worktree-manager.js';
-import { detectTestCommand, runTests } from './test-runner.js';
+import { detectTestCommand, runTests, testRunFoundNoTests } from './test-runner.js';
 
 export type RunState = 'CREATED' | 'ANALYZING' | 'PLANNING' | 'AWAITING_APPROVAL' | 'EXECUTING' | 'REVIEWING' | 'CORRECTING' | 'TESTING' | 'INTEGRATING' | 'PAUSED' | 'BLOCKED' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
 export type CollaborationPolicy = 'ALL_AVAILABLE' | 'BALANCED' | 'SINGLE_AGENT';
@@ -289,13 +289,13 @@ export class SupervisorEngine {
 
   private availableAgents(): string[] {
     const registered = new Set(this.registeredAgentIds());
-    return this.options.store.all<{ id: string; support_level: string; available: number; capabilities: string; details: string | null }>("SELECT a.id,a.support_level,a.available,a.capabilities,c.details FROM agents a LEFT JOIN agent_capabilities c ON c.agent_id=a.id AND c.capability='task-submission' WHERE a.available=1 AND a.support_level='supported' AND a.connection_status<>'error' ORDER BY a.id")
+    return preferPrimaryAgent(this.options.store.all<{ id: string; support_level: string; available: number; capabilities: string; details: string | null }>("SELECT a.id,a.support_level,a.available,a.capabilities,c.details FROM agents a LEFT JOIN agent_capabilities c ON c.agent_id=a.id AND c.capability='task-submission' WHERE a.available=1 AND a.support_level='supported' AND a.connection_status<>'error' ORDER BY a.id")
       .filter((agent) => {
         if (!registered.has(agent.id)) return false;
         const capabilities = safeArray(agent.capabilities);
         const explicitTaskCapability = this.options.store.all<{ supported: number }>("SELECT supported FROM agent_capabilities WHERE agent_id=? AND capability='task-submission'", [agent.id])[0];
         return (explicitTaskCapability ? explicitTaskCapability.supported === 1 : capabilities.includes('task-submission')) && !/authentication required|login required|not authenticated/i.test(agent.details ?? '');
-      }).map((agent) => agent.id);
+      }).map((agent) => agent.id));
   }
 
   private registeredAgentIds(): string[] {
@@ -531,7 +531,7 @@ export class SupervisorEngine {
     const artifact = await this.buildReviewArtifact(run, original, worktree?.directory);
     if (!artifact.files.length || !artifact.diff.trim()) {
       await this.options.store.run('INSERT INTO supervisor_reviews (id,run_id,task_id,reviewer_agent_id,verdict,findings,timestamp) VALUES (?,?,?,?,?,?,?)', [randomUUID(), runId, taskId, 'unavailable', 'UNVERIFIED', JSON.stringify(['No actual changed-file or diff artifact was available; no review task was fabricated.']), new Date().toISOString()]);
-      await this.recordAgentExclusions(run, eligible.filter((id) => !reviewed.includes(id)).map((id) => ({ id, reason: 'Review was not dispatched because no code or diff artifact was available.' })));
+      await this.recordAgentExclusions(run, eligible.filter((id) => !current.includes(id) && !reviewed.includes(id)).map((id) => ({ id, reason: 'Review was not dispatched because the agent was unavailable.' })));
       await this.recordDecision(runId, fallbackDecision('WAIT', 'Cross-agent review is unverified because no code artifact is available.', taskId), false, 'No review task was dispatched');
       await this.verifyAndIntegrate(runId, planIndex, taskId);
       return;
@@ -553,7 +553,9 @@ export class SupervisorEngine {
     let artifact = await this.options.worktrees.reviewArtifact(directory).catch(() => ({ files: [] as string[], diff: '' }));
     if (artifact.files.length && artifact.diff.trim()) return artifact;
     const root = path.resolve(directory);
-    const changed = this.options.store.all<{ path: string }>('SELECT DISTINCT path FROM change_records WHERE project_id=? AND task_id=? ORDER BY path LIMIT 40', [run.project_id, task.id]);
+    const startedAt = task.startedAt ?? task.createdAt;
+    const endedAt = task.completedAt ?? new Date().toISOString();
+    const changed = this.options.store.all<{ path: string }>('SELECT DISTINCT path FROM change_records WHERE project_id=? AND (task_id=? OR (task_id IS NULL AND detected_at>=? AND detected_at<=?)) ORDER BY path LIMIT 40', [run.project_id, task.id, startedAt, endedAt]);
     const files = [...new Set([...artifact.files, ...changed.map((row) => row.path)])];
     const content: string[] = [];
     for (const relativePath of files) {
@@ -738,8 +740,8 @@ export class SupervisorEngine {
       result = await runTests({ projectDirectory: testDirectory, command: detectTestCommand(testDirectory), timeoutMs: this.limits.testTimeoutMs, signal: controller.signal });
     } finally { this.controllers.delete(runId); }
     await this.options.store.run('INSERT INTO supervisor_test_results (id,run_id,task_id,project_id,command,passed,skipped,exit_code,output,duration_ms,timestamp) VALUES (?,?,?,?,?,?,?,?,?,?,?)', [randomUUID(), runId, taskId, run.project_id, result.command, result.passed ? 1 : 0, result.skipped ? 1 : 0, result.exitCode, result.output.slice(0, 20000), result.durationMs, new Date().toISOString()]);
-    await this.recordDecision(runId, fallbackDecision('REQUEST_TEST', `Tests ${result.skipped ? 'skipped' : result.passed ? 'passed' : 'failed'}: ${result.command}.`, taskId), true, `Exit ${result.exitCode ?? 'n/a'}`);
-    if (!result.skipped && !result.passed) {
+      await this.recordDecision(runId, fallbackDecision('REQUEST_TEST', `Tests ${result.skipped ? 'skipped' : result.noTests ? 'did not run' : result.passed ? 'passed' : 'failed'}: ${result.command}.`, taskId), true, `Exit ${result.exitCode ?? 'n/a'}`);
+    if (!result.skipped && !result.noTests && !result.passed) {
       const counters = this.counters(run);
       if ((counters.corrections ?? 0) < this.limits.maxCorrections) {
         const count = await this.bump(runId, 'corrections');
@@ -828,8 +830,10 @@ export class SupervisorEngine {
     for (const exclusion of excludedAgents) if (exclusion.reason) unverified.push(`${exclusion.id ?? 'Concurrency'} excluded: ${exclusion.reason}`);
     if (reviews.some((review) => review.verdict === 'BLOCKED')) reasons.push('A review returned a BLOCKED verdict');
     if (reviews.some((review) => review.verdict === 'UNVERIFIED')) reasons.push('A required independent review was unavailable or failed.');
-    const tests = this.options.store.all<{ passed: number; skipped: number }>('SELECT passed,skipped FROM supervisor_test_results WHERE run_id=? ORDER BY timestamp DESC', [runId]);
-    const testSummary = tests[0] ? tests[0].skipped ? 'UNVERIFIED: no trusted test command was available' : tests[0].passed ? 'PASSED' : 'FAILED' : 'NOT RUN';
+    const tests = this.options.store.all<{ passed: number; skipped: number; output: string }>('SELECT passed,skipped,output FROM supervisor_test_results WHERE run_id=? ORDER BY timestamp DESC', [runId]);
+    const latestTest = tests[0];
+    const testSummary = !latestTest ? 'NOT RUN' : latestTest.skipped ? 'UNVERIFIED: no trusted test command was available' : latestTest.passed ? 'PASSED' : testRunFoundNoTests(latestTest.output ?? '') ? 'UNVERIFIED: no tests were found' : 'FAILED';
+    if (testSummary === 'UNVERIFIED: no tests were found') unverified.push('No tests were found in the project root; test verification was not performed.');
     if (testSummary === 'FAILED') reasons.push('The most recent test run failed');
     const conflicts = this.options.store.all<{ summary: string }>('SELECT summary FROM conflict_records WHERE project_id=? AND resolved_at IS NULL LIMIT 5', [run.project_id]);
     if (conflicts.length) unverified.push(`${conflicts.length} unresolved workspace conflict(s)`);
