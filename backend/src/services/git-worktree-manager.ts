@@ -44,16 +44,16 @@ export class GitWorktreeManager {
     for (const file of untrackedFiles) {
       try {
         const content = await readFile(path.resolve(directory, file), 'utf8');
-        untracked.push(`--- new file: ${file}\n${content.slice(0, 10000)}`);
+        untracked.push(content.includes('\0') ? `--- new file: ${file}\n(binary content omitted)` : `--- new file: ${file}\n${content.slice(0, 10000)}`);
       } catch { /* Binary or unreadable files remain listed in the artifact. */ }
     }
     return { files, diff: `${stdout}\n${untracked.join('\n')}`.slice(0, 30000) };
   }
 
-  async integrate(directory: string, repositoryDirectory: string): Promise<{ files: string[]; targetBranch: string }> {
+  async integrate(directory: string, repositoryDirectory: string, allowOwnedChanges = false): Promise<{ files: string[]; targetBranch: string }> {
     const repository = await this.repositoryRoot(repositoryDirectory);
     const { stdout: status } = await execFileAsync('git', ['-C', repository, 'status', '--porcelain=v1', '--untracked-files=all'], { windowsHide: true, timeout: 10000 });
-    if (status.trim()) throw new Error('The canonical project has uncommitted changes. Commit or move them before integration.');
+    if (status.trim() && !allowOwnedChanges) throw new Error('The canonical project has uncommitted changes. Commit or move them before integration.');
     const { stdout: targetBranch } = await execFileAsync('git', ['-C', repository, 'branch', '--show-current'], { windowsHide: true, timeout: 5000 });
     const { stdout: sourceBranch } = await execFileAsync('git', ['-C', directory, 'branch', '--show-current'], { windowsHide: true, timeout: 5000 });
     if (!sourceBranch.trim()) throw new Error('The task worktree is detached from its task branch');

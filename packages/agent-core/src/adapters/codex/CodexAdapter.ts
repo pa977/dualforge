@@ -19,6 +19,10 @@ export class CodexUnsupportedCapabilityError extends Error {
 
 type SessionRecord = AgentSession & { directory: string; taskId: string | null };
 
+export function sanitizeTaskPrompt(prompt: string): string {
+  return prompt.replace(/\0/g, '');
+}
+
 export class CodexAdapter implements AgentAdapter {
   readonly id = 'codex';
   readonly name = 'OpenAI Codex CLI';
@@ -105,11 +109,12 @@ export class CodexAdapter implements AgentAdapter {
     const session = this.sessions.get(sessionId);
     if (!this.connected || !session) throw new Error('Codex session was not found or is disconnected');
     if (this.processes.has(sessionId)) throw new Error('Codex session already has a running task');
-    if (!prompt.trim() || prompt.length > 20000) throw new Error('Task prompt must contain 1–20000 characters');
+    const safePrompt = sanitizeTaskPrompt(prompt);
+    if (!safePrompt.trim() || safePrompt.length > 20000) throw new Error('Task prompt must contain 1–20000 characters');
     session.projectId = projectId;
     session.taskId = taskId;
     await this.options.persistSession?.(publicSession(session), session.directory, taskId);
-    const child = spawn(this.executablePath!, ['exec', '--json', '--skip-git-repo-check', '--cd', session.directory, '--sandbox', 'workspace-write', '--ephemeral', prompt], {
+    const child = spawn(this.executablePath!, ['exec', '--json', '--skip-git-repo-check', '--cd', session.directory, '--sandbox', 'workspace-write', '--ephemeral', safePrompt], {
       cwd: session.directory, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     });
     this.processes.set(sessionId, child);

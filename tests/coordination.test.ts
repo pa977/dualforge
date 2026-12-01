@@ -6,6 +6,7 @@ import { SqliteStore } from '../backend/src/database/store';
 import { EventBus } from '../backend/src/events/event-bus';
 import { TaskCoordinator } from '../backend/src/services/task-coordinator';
 import { TaskService } from '../backend/src/services/task-service';
+import { sanitizeTaskPrompt } from '@dualforge/agent-core/adapters/codex';
 
 async function setup() {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'dualforge-coordination-'));
@@ -175,5 +176,10 @@ describe('Task coordinator', () => {
     expect(await ctx.coordinator.recoverInterruptedTasks()).toBe(1);
     expect(ctx.coordinator.getTask(task.id)).toMatchObject({ status: 'blocked', error: expect.stringContaining('Backend restarted') });
     expect(ctx.dispatched).toEqual([]);
+  });
+
+  it('removes null bytes from CLI task prompts', () => {
+    expect(sanitizeTaskPrompt('Review\0 binary content')).toBe('Review binary content');
+    expect(sanitizeTaskPrompt('clean prompt')).toBe('clean prompt');
   });
 });

@@ -80,6 +80,7 @@ export class SupervisorEngine {
   private chain: Promise<void> = Promise.resolve();
   private queued = 0;
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly reconcileTimers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly controllers = new Map<string, AbortController>();
 
   constructor(private readonly options: SupervisorEngineOptions) {
@@ -170,10 +171,16 @@ export class SupervisorEngine {
     }
     const timer = this.timers.get(runId);
     if (timer) clearTimeout(timer);
+    const reconcileTimer = this.reconcileTimers.get(runId);
+    if (reconcileTimer) clearInterval(reconcileTimer);
+    this.reconcileTimers.delete(runId);
     if (ACTIVE_STATES.has(state)) {
       const watchdog = setTimeout(() => void this.enqueue(() => this.onRunTimeout(runId)), this.limits.runTimeoutMs);
       watchdog.unref?.();
       this.timers.set(runId, watchdog);
+      const reconcile = setInterval(() => void this.enqueue(() => this.reevaluate(runId)), 15000);
+      reconcile.unref?.();
+      this.reconcileTimers.set(runId, reconcile);
     } else this.timers.delete(runId);
   }
 
@@ -291,6 +298,7 @@ export class SupervisorEngine {
     const registered = new Set(this.registeredAgentIds());
     return preferPrimaryAgent(this.options.store.all<{ id: string; support_level: string; available: number; capabilities: string; details: string | null }>("SELECT a.id,a.support_level,a.available,a.capabilities,c.details FROM agents a LEFT JOIN agent_capabilities c ON c.agent_id=a.id AND c.capability='task-submission' WHERE a.available=1 AND a.support_level='supported' AND a.connection_status<>'error' ORDER BY a.id")
       .filter((agent) => {
+        if (process.env.DUALFORGE_DISABLE_ANTIGRAVITY === '1' && agent.id === 'antigravity') return false;
         if (!registered.has(agent.id)) return false;
         const capabilities = safeArray(agent.capabilities);
         const explicitTaskCapability = this.options.store.all<{ supported: number }>("SELECT supported FROM agent_capabilities WHERE agent_id=? AND capability='task-submission'", [agent.id])[0];
@@ -308,6 +316,12 @@ export class SupervisorEngine {
     const allowed = eligible.length ? new Set(eligible) : null;
     const excluded = new Set((safeArray(run.excluded_agents) as Array<{ id?: string | null }>).map((item) => item.id).filter((id): id is string => Boolean(id)));
     return this.availableAgents().filter((id) => (!allowed || allowed.has(id)) && !excluded.has(id));
+  }
+
+  private leastLoadedAgent(ids: string[], exclude?: string | null): string | undefined {
+    const active = new Set(['running', 'in_progress', 'queued', 'waiting']);
+    const tasks = this.options.tasks.listTasks();
+    return ids.filter((id) => id !== exclude).sort((a, b) => tasks.filter((task) => task.assignedAgentId === a && active.has(task.status)).length - tasks.filter((task) => task.assignedAgentId === b && active.has(task.status)).length)[0];
   }
 
   private enforcePolicy(tasks: PlannedTask[], objective: string, agents: string[], policy: CollaborationPolicy): PlannedTask[] {
@@ -562,7 +576,10 @@ export class SupervisorEngine {
       const absolutePath = path.resolve(root, relativePath);
       const relative = path.relative(root, absolutePath);
       if (relative.startsWith('..') || path.isAbsolute(relative)) continue;
-      try { content.push(`--- changed file: ${relativePath}\n${(await readFile(absolutePath, 'utf8')).slice(0, 5000)}`); } catch { /* unreadable changes remain listed as artifact references */ }
+      try {
+        const text = await readFile(absolutePath, 'utf8');
+        content.push(text.includes('\0') ? `--- changed file: ${relativePath}\n(binary content omitted)` : `--- changed file: ${relativePath}\n${text.slice(0, 5000)}`);
+      } catch { /* unreadable changes remain listed as artifact references */ }
     }
     artifact = { files, diff: [artifact.diff, ...content].filter(Boolean).join('\n').slice(0, 30000) };
     return artifact;
@@ -627,7 +644,7 @@ export class SupervisorEngine {
     if (!original) return;
     let agentId = original.assignedAgentId ?? (safeArray(run.eligible_agents) as string[])[0] ?? '';
     const available = this.runAvailableAgents(run);
-    if (!available.includes(agentId) && available.length) agentId = available[0]!;
+    if (!available.includes(agentId) && available.length) agentId = this.leastLoadedAgent(available) ?? available[0]!;
     if (!available.includes(agentId)) { await this.setState(runId, 'BLOCKED', 'No eligible agent is available to apply the requested correction.'); return; }
     const correction = await this.options.tasks.createAssignedTask({
       projectId: run.project_id, agentId, title: `Correction: ${original.title}`,
@@ -694,7 +711,7 @@ export class SupervisorEngine {
       await this.options.store.run('UPDATE supervisor_run_tasks SET task_id=? WHERE run_id=? AND plan_index=?', [retry.id, run.id, mapping.plan_index]);
       await this.setState(run.id, 'EXECUTING');
     } else if (action === 'REASSIGN_TASK') {
-      const reviewer = this.runAvailableAgents(run).find((id) => id !== original.assignedAgentId);
+      const reviewer = this.leastLoadedAgent(this.runAvailableAgents(run), original.assignedAgentId);
       if (reviewer) {
         await this.bump(run.id, 'reassignments');
         const reassigned = await this.options.tasks.createAssignedTask({
@@ -765,10 +782,11 @@ export class SupervisorEngine {
     if (!this.checkGuard(run)) return;
     await this.setState(runId, 'INTEGRATING');
     const metadata = this.options.store.all<{ directory: string; status: string }>('SELECT directory,status FROM worktree_metadata WHERE task_id=?', [taskId])[0];
+    const priorIntegration = this.options.store.all<{ task_id: string }>("SELECT w.task_id FROM supervisor_run_tasks m JOIN worktree_metadata w ON w.task_id=m.task_id WHERE m.run_id=? AND w.status='integrated' LIMIT 1", [runId]).length > 0;
     let integration: string;
     if (metadata && metadata.status !== 'integrated') {
       try {
-        await this.options.worktrees.integrate(metadata.directory, this.projectDirectory(run.project_id));
+        await this.options.worktrees.integrate(metadata.directory, this.projectDirectory(run.project_id), priorIntegration);
         await this.options.store.run("UPDATE worktree_metadata SET status='integrated',last_inspected_at=? WHERE task_id=?", [new Date().toISOString(), taskId]);
         integration = 'Integrated isolated worktree changes into the canonical workspace.';
       } catch (error) {
@@ -787,23 +805,38 @@ export class SupervisorEngine {
 
   private async reevaluate(runId: string): Promise<void> {
     const run = this.getRun(runId)!;
-    const mappings = this.options.store.all<{ plan_index: number; task_id: string | null; review_task_id: string | null }>('SELECT * FROM supervisor_run_tasks WHERE run_id=? ORDER BY plan_index', [runId]);
+    const mappings = this.options.store.all<{ run_id: string; plan_index: number; task_id: string | null; review_task_id: string | null }>('SELECT * FROM supervisor_run_tasks WHERE run_id=? ORDER BY plan_index', [runId]);
     const pending = mappings.filter((row) => {
       const task = row.task_id ? this.options.tasks.getTask(row.task_id) : undefined;
       return !task || !['completed', 'failed', 'cancelled', 'blocked'].includes(task.status);
     });
     if (pending.length) return;
+    if (!this.checkGuard(run)) return;
+    for (const mapping of mappings) {
+      if (!mapping.review_task_id) continue;
+      const review = this.options.tasks.getTask(mapping.review_task_id);
+      if (review?.status !== 'completed' || !mapping.task_id) continue;
+      const recorded = this.options.store.all('SELECT 1 FROM supervisor_reviews WHERE run_id=? AND task_id=? LIMIT 1', [runId, mapping.task_id]).length;
+      if (!recorded) await this.onReviewComplete(run, mapping, review);
+    }
     await this.evaluateCompletion(runId);
   }
 
   private async evaluateCompletion(runId: string): Promise<void> {
     const run = this.getRun(runId)!;
     const mappings = this.options.store.all<{ plan_index: number; task_id: string | null; review_task_id: string | null }>('SELECT * FROM supervisor_run_tasks WHERE run_id=? ORDER BY plan_index', [runId]);
+    const plan = safeArray(run.plan) as PlannedTask[];
     if (!mappings.length || mappings.some((mapping) => {
       const task = mapping.task_id ? this.options.tasks.getTask(mapping.task_id) : undefined;
       return !task || task.status !== 'completed';
     })) return;
-    const plan = safeArray(run.plan) as PlannedTask[];
+    if (mappings.some((mapping) => {
+      const task = mapping.task_id ? this.options.tasks.getTask(mapping.task_id) : undefined;
+      return task?.status === 'completed' && plan[mapping.plan_index]?.reviewRequired !== false && !mapping.review_task_id
+        && mapping.task_id && !this.options.store.all('SELECT 1 FROM supervisor_reviews WHERE run_id=? AND task_id=? LIMIT 1', [runId, mapping.task_id]).length;
+    })) return;
+    if (this.options.store.all("SELECT 1 FROM tasks WHERE coordination_group=? AND status IN ('running','in_progress','queued','waiting') LIMIT 1", [runId]).length) return;
+    if (mappings.some((mapping) => mapping.task_id && this.options.store.all("SELECT 1 FROM worktree_metadata WHERE task_id=? AND status<>'integrated' LIMIT 1", [mapping.task_id]).length)) return;
     const reasons: string[] = [];
     const implemented: string[] = [];
     const unverified: string[] = [];
@@ -868,6 +901,8 @@ export class SupervisorEngine {
   close(): void {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
+    for (const timer of this.reconcileTimers.values()) clearInterval(timer);
+    this.reconcileTimers.clear();
     for (const controller of this.controllers.values()) controller.abort();
     this.controllers.clear();
   }
